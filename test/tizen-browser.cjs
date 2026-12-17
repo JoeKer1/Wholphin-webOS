@@ -25,14 +25,21 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       Overview: "Example",
       ImageTags: { Primary: "poster" },
       UserData: { PlaybackPositionTicks: 300000000 },
-      MediaSources: [{ Id: "source", MediaStreams: [] }],
+      MediaSources: [{
+        Id: "source", Container: "mkv", DefaultAudioStreamIndex: 2, DefaultSubtitleStreamIndex: -1,
+        MediaStreams: [
+          {Index: 1, Type: "Video", Codec: "hevc", Width: 1920, Height: 1080, Profile: "Main 10", Level: 120, BitDepth: 10, VideoRangeType: "SDR"},
+          {Index: 2, Type: "Audio", Codec: "aac", Channels: 6, IsDefault: true},
+          {Index: 3, Type: "Audio", Codec: "aac", Channels: 2},
+        ],
+      }],
     };
     await page.route("https://jellyfin.test/**", (r) => {
-      const u = new URL(r.request().url());
+      const u = new URL(r.request().url()), body = r.request().postDataJSON();
       requests.push({
         path: u.pathname,
         auth: r.request().headers().authorization,
-        body: r.request().postDataJSON(),
+        body,
       });
       if (u.pathname.includes("/Images/")) return r.fulfill({ status: 200, contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>' });
       let data = { Items: [] };
@@ -48,7 +55,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
           PlaySessionId: "play",
           MediaSources: [
             {
-              Id: "source",
+              ...movie.MediaSources[0],
+              SupportsDirectPlay: !!body && body.EnableDirectPlay,
               TranscodingUrl: "/Videos/movie/master.m3u8?api_key=token",
               TranscodingContainer: "ts",
             },
@@ -152,6 +160,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       .getByRole("button", { name: "Samsung test movie", exact: true })
       .first()
       .click();
+    const resume = await page.getByRole("button", { name: /^Resume/ }).first().elementHandle();
     await page
       .getByRole("button", { name: /^Resume/, exact: false })
       .first()
@@ -161,6 +170,18 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
         window.testSamsung.state === "PLAYING" &&
         window.testSamsung.time >= 30000,
     );
+    assert.match(await page.evaluate(() => window.testSamsung.url), /stream\?Static=true/);
+    const infos = () => requests.filter(r => r.path.endsWith("/PlaybackInfo") && r.body).map(r => r.body);
+    const first = infos()[0];
+    assert.equal(first.MaxAudioChannels, 6);
+    assert.ok(first.DeviceProfile.DirectPlayProfiles.some(p => p.Container === "mkv" && p.VideoCodec === "hevc"));
+    await page.waitForFunction(() => window.testSamsung.time > 30000);
+    await page.evaluate(() => window.testSamsung.listener.onerror());
+    await page.waitForFunction(() => window.testSamsung.state === "PLAYING" && window.testSamsung.url.includes("master.m3u8"));
+    assert.equal(infos().length, 2);
+    assert.equal(infos()[1].EnableDirectPlay, false);
+    assert.equal(infos()[1].AllowVideoStreamCopy, false);
+    assert.ok(infos()[1].StartTimeTicks >= 300000000);
     assert.ok(
       (await page.evaluate(() => window.testSamsung.url)).includes(
         "master.m3u8",
@@ -193,17 +214,19 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     await page.evaluate(()=>document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:10009,bubbles:true})));
     await page.locator("#player[hidden]").waitFor({ state: "attached" });
     assert.equal(await page.evaluate(() => window.testSamsung.state), "NONE");
+    await page.waitForFunction((button) => !button.isConnected, resume);
     await page.waitForFunction(() => document.activeElement && document.activeElement.closest("main"));
     await page.locator("nav [data-nav=settings]").focus();
     await page.waitForFunction(() => document.querySelector("header").getBoundingClientRect().width >= 329);
     await page.locator("nav [data-nav=settings]").click();
+    await page.getByRole("button", { name: "Device", exact: true }).click();
     assert.equal(
       await page
         .getByRole("button", {
-          name: "Playback mode: Samsung AVPlay (Compatibility)",
+          name: "Playback mode: Samsung AVPlay (Automatic)",
           exact: true,
         })
-        .isDisabled(),
+        .isEnabled(),
       true,
     );
     assert.equal(

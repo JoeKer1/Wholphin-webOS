@@ -14,6 +14,8 @@ import android.speech.RecognizerIntent;
 import android.view.KeyEvent;
 import android.view.Display;
 import androidx.media3.common.Format;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
@@ -67,6 +69,9 @@ public final class MainActivity extends Activity {
     private AppUpdater updater;
     private PlayerView video;
     private ExoPlayer player;
+    private SurfaceView mpvSurface;
+    private MpvPlayback mpv;
+    private SurfaceHolder.Callback mpvSurfaceCallback;
     private PlaybackSession mediaSession;
     private TvHomeIntegration tvHome;
     private final java.util.concurrent.ExecutorService artworkWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -136,6 +141,7 @@ public final class MainActivity extends Activity {
             View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         setContentView(R.layout.main);
         video = findViewById(R.id.native_player);
+        mpvSurface = findViewById(R.id.mpv_surface);
         // Letterbox/pillarbox bars must remain true black, including HDR playback.
         video.setBackgroundColor(Color.BLACK);
         video.setShutterBackgroundColor(Color.BLACK);
@@ -222,7 +228,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void updateCommand(String action) {
             handler.post(() -> {
                 if (destroyed || !foreground || !HOME.equals(web.getUrl())) return;
-                if (player != null && !action.equals("status") && !action.equals("check")) return;
+                if (hasPlayer() && !action.equals("status") && !action.equals("check")) return;
                 updater.command(action);
             });
         }
@@ -239,7 +245,9 @@ public final class MainActivity extends Activity {
         }
         @JavascriptInterface public String capabilities() {
             JSONObject data = PlaybackCapabilities.read(MainActivity.this);
-            try { data.put("watchNextStatus", tvHome.status()); } catch (Exception ignored) {}
+            try {
+                data.put("watchNextStatus", tvHome.status()).put("mpv", true);
+            } catch (Exception ignored) {}
             return data.toString();
         }
         @JavascriptInterface public void systemProfile(String profile) {
@@ -295,6 +303,10 @@ public final class MainActivity extends Activity {
                 uri.getHost() == null || uri.getUserInfo() != null) { send("error"); return; }
             JSONObject tracks = command.optJSONObject("tracks");
             if (tracks != null && tracks.optBoolean("unavailable")) { send("error"); return; }
+            if (tracks != null && tracks.optBoolean("mpv")) {
+                startMpv(uri, tracks, command.optJSONObject("media"));
+                return;
+            }
             audioTrack = tracks == null ? -1 : tracks.optInt("audio", -1);
             subtitleTrack = tracks == null ? -1 : tracks.optInt("subtitle", -1);
             externalSubtitle = tracks == null ? -1 : tracks.optInt("externalIndex", -1);
@@ -339,15 +351,7 @@ public final class MainActivity extends Activity {
             player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitleTrack < 0 && externalSubtitle < 0).build());
             final int token = generation;
-            mediaSession = new PlaybackSession(this, (action, position) -> {
-                if (!foreground || destroyed || player == null || token != generation || !HOME.equals(web.getUrl())) return;
-                try {
-                    JSONObject data = new JSONObject().put("id", token).put("type", "media-command")
-                        .put("action", action).put("position", position);
-                    web.evaluateJavascript("window.EmberFireTV && window.EmberFireTV.receive(" + data + ")", null);
-                } catch (Exception ignored) {}
-            });
-            mediaSession.setInfo(command.optJSONObject("media"));
+            startMediaSession(command.optJSONObject("media"));
             player.addListener(new Player.Listener() {
                 private boolean current() { return player != null && token == generation; }
                 @Override public void onPlaybackStateChanged(int state) {
@@ -410,13 +414,17 @@ public final class MainActivity extends Activity {
         }
         if (id != generation) return;
         if (name.equals("close")) { release(); return; }
-        if (player == null) return;
+        if (!hasPlayer()) return;
         switch (name) {
             case "mediaInfo":
-                if (mediaSession != null) { mediaSession.setInfo(command.optJSONObject("media")); mediaSession.update(player, foreground); }
+                if (mediaSession != null) {
+                    mediaSession.setInfo(command.optJSONObject("media"));
+                    if (player != null) mediaSession.update(player, foreground);
+                }
                 break;
             case "tracks":
                 JSONObject selection = command.getJSONObject("tracks");
+                if (mpv != null) { mpv.tracks(selection); break; }
                 int previousAudio = audioTrack, previousSubtitle = subtitleTrack, previousExternal = externalSubtitle;
                 audioTrack = selection.optInt("audio", -1);
                 subtitleTrack = selection.optInt("subtitle", -1);
@@ -428,9 +436,16 @@ public final class MainActivity extends Activity {
                     tracksApplied = true; send("tracksfailed");
                 }
                 break;
-            case "play": if (foreground) player.play(); break;
-            case "pause": player.pause(); break;
+            case "play":
+                if (foreground) {
+                    if (mpv != null) mpv.play(); else player.play();
+                }
+                break;
+            case "pause":
+                if (mpv != null) mpv.pause(); else player.pause();
+                break;
             case "seek":
+                if (mpv != null) { mpv.seek(command.getLong("ms")); break; }
                 seeking = true;
                 player.seekTo(Math.max(0, command.getLong("ms")));
                 handler.post(() -> {
@@ -448,12 +463,68 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams bounds = new FrameLayout.LayoutParams(width, height);
                 bounds.leftMargin = (int)Math.round(command.getDouble("left") * sx);
                 bounds.topMargin = (int)Math.round(command.getDouble("top") * sy);
-                video.setLayoutParams(bounds);
-                video.setResizeMode(command.optBoolean("fill") ?
-                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM : AspectRatioFrameLayout.RESIZE_MODE_FIT);
+                boolean fill = command.optBoolean("fill");
+                if (mpv != null) {
+                    mpvSurface.setLayoutParams(bounds);
+                    mpv.fill(fill);
+                } else {
+                    video.setLayoutParams(bounds);
+                    video.setResizeMode(fill ?
+                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM : AspectRatioFrameLayout.RESIZE_MODE_FIT);
+                }
                 break;
         }
     }
+    private boolean hasPlayer() { return player != null || mpv != null; }
+
+    private void startMediaSession(JSONObject info) {
+        int token = generation;
+        mediaSession = new PlaybackSession(this, (action, position) -> {
+            if (!foreground || destroyed || !hasPlayer() || token != generation || !HOME.equals(web.getUrl())) return;
+            try {
+                JSONObject data = new JSONObject().put("id", token).put("type", "media-command")
+                    .put("action", action).put("position", position);
+                web.evaluateJavascript("window.EmberFireTV && window.EmberFireTV.receive(" + data + ")", null);
+            } catch (Exception ignored) {}
+        });
+        mediaSession.setInfo(info);
+    }
+
+    private void startMpv(Uri uri, JSONObject tracks, JSONObject info) {
+        int token = generation;
+        mpv = new MpvPlayback(this, handler, uri, tracks, (type, state) -> sendMpv(token, type, state));
+        startMediaSession(info);
+        MpvPlayback active = mpv;
+        mpvSurfaceCallback = new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) { active.open(holder.getSurface()); }
+            @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+            @Override public void surfaceDestroyed(SurfaceHolder holder) {
+                if (mpv == active && foreground) sendMpv(token, "error", null);
+            }
+        };
+        SurfaceHolder holder = mpvSurface.getHolder();
+        holder.addCallback(mpvSurfaceCallback);
+        mpvSurface.setVisibility(View.VISIBLE);
+        if (holder.getSurface().isValid()) active.open(holder.getSurface());
+    }
+
+    private void sendMpv(int token, String type, MpvPlayback.Snapshot state) {
+        if (destroyed || mpv == null || generation != token) return;
+        try {
+            JSONObject data = new JSONObject().put("id", token).put("type", type);
+            if (state != null) {
+                if (mediaSession != null) mediaSession.update(state.state, state.position, state.seekable,
+                    !state.paused, !state.paused && state.state == Player.STATE_READY ? 1 : 0, foreground);
+                data.put("position", state.position).put("duration", state.duration)
+                    .put("width", state.width).put("height", state.height).put("paused", state.paused);
+                if (state.seekable && state.duration > 0) data.put("seekStart", 0).put("seekEnd", state.duration);
+                data.put("diagnostics", new JSONObject().put("engine", "mpv").put("state", state.state)
+                    .put("bufferMs", state.buffer).put("frameRate", state.fps));
+            }
+            web.evaluateJavascript("window.EmberFireTV && window.EmberFireTV.receive(" + data + ")", null);
+        } catch (Exception ignored) { /* Activity is closing. */ }
+    }
+
     private boolean applyTracks(Tracks tracks) {
         if (tracksApplied || player == null) return true;
         TrackSelectionParameters.Builder selection = player.getTrackSelectionParameters().buildUpon()
@@ -520,6 +591,13 @@ public final class MainActivity extends Activity {
     }
     private void release() {
         restoreDisplay();
+        if (mpv != null) {
+            mpv.close();
+            mpv = null;
+            mpvSurface.getHolder().removeCallback(mpvSurfaceCallback);
+            mpvSurfaceCallback = null;
+            mpvSurface.setVisibility(View.GONE);
+        }
         if (mediaSession != null) { mediaSession.release(); mediaSession = null; }
         if (assView != null) {
             video.getSubtitleView().removeView(assView);
@@ -561,7 +639,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() { key(27); }
     private void startVoiceSearch(int id) {
         if (destroyed || !HOME.equals(web.getUrl())) return;
-        if (!foreground || voiceSearchId != 0 || player != null) {
+        if (!foreground || voiceSearchId != 0 || hasPlayer()) {
             voiceSearchResult(id, "unavailable", "");
             return;
         }
@@ -616,6 +694,7 @@ public final class MainActivity extends Activity {
         restoreDisplay();
         web.evaluateJavascript("document.dispatchEvent(new Event('ember-suspend'))", null);
         if (player != null) player.pause();
+        if (mpv != null) mpv.pause();
         if (mediaSession != null) mediaSession.deactivate();
         super.onPause();
     }

@@ -46,17 +46,24 @@
   // Fetch keeps LAN HTTP support, while blob URLs remain local to this page.
   var imageRequests = new WeakMap();
   function loadImage(img, url) {
-    var request = {};
-    imageRequests.set(img, request);
-    if (!/^http:\/\//i.test(url)) { img.src = url; return; }
-    fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" })
+    var previous = imageRequests.get(img);
+    if (previous && previous.abort) previous.abort();
+    if (!/^http:\/\//i.test(url)) {
+      imageRequests.delete(img);
+      img.src = url;
+      return;
+    }
+    var token = typeof AbortController === "function" ? new AbortController() : {};
+    imageRequests.set(img, token);
+    fetch(url, { signal: token.signal, credentials: "omit", referrerPolicy: "no-referrer" })
       .then(function (response) {
         if (!response.ok) throw new Error("Image unavailable");
         return response.blob();
       })
       .then(function (blob) {
-        if (imageRequests.get(img) !== request) return;
+        if (imageRequests.get(img) !== token) return;
         var source = URL.createObjectURL(blob);
+        imageRequests.delete(img);
         function release() {
           URL.revokeObjectURL(source);
           img.removeEventListener("load", release);
@@ -67,7 +74,9 @@
         img.src = source;
       })
       .catch(function () {
-        if (imageRequests.get(img) === request) img.dispatchEvent(new Event("error"));
+        if (imageRequests.get(img) !== token) return;
+        imageRequests.delete(img);
+        img.dispatchEvent(new Event("error"));
       });
   }
   var deviceIdentity = capabilities(),
@@ -122,8 +131,9 @@
     saveHdrOptions: function (value) { localStorage.setItem("ember-hdr-options", JSON.stringify(value)); },
     playbackDiagnostics: capabilities,
     nativeSubtitle: function (source, index) { return root.EmberFirePlayback.nativeSubtitle(source, index); },
+    supportsMpv: deviceIdentity.mpv === true,
     playbackPolicy: function (source, options, index) { return root.EmberFirePlayback.policy(source, options, index, playbackCapabilities()); },
-    playbackProfile: function (fallback, source) { return root.EmberFirePlayback.profile(playbackCapabilities(), fallback, source); },
+    playbackProfile: function (fallback, source, policy) { return root.EmberFirePlayback.profile(playbackCapabilities(), fallback, source, policy && policy.mpv); },
     playbackTracks: function () { return root.EmberFirePlayback.tracks.apply(null, arguments); },
     id: "firetv",
     deviceName: deviceName,
@@ -178,7 +188,11 @@
         if (data.type === "playing") settle();
         if (data.type === "ended") paused = true;
         if (data.type === "error") {
+          ready = false;
+          seeking = false;
+          range = null;
           error = { code: 4, message: deviceName + " playback failed." };
+          settleTracks(new Error(error.message));
           settle(new Error(error.message));
         }
         rect();
@@ -219,11 +233,13 @@
           send("close");
           id++;
           ready = false; paused = true; seeking = false;
+          width = height = 0;
           time = 0; duration = NaN; range = null; format = null; diagnostics = null; error = null; lastRect = "";
           if (source) { send("load", { url: source.split("#")[0], tracks: tracks, media: media }); rect(); }
         },
         play: function () {
           return new Promise(function (resolve, reject) {
+            if (error) return reject(new Error(error.message));
             if (!source) return reject(new Error("No playback source."));
             pending.push({ resolve: resolve, reject: reject });
             send("play");
@@ -254,7 +270,11 @@
           set: function (handler) { element["on" + name] = handler; },
         });
       });
-      new MutationObserver(rect).observe(document.body, { attributes: true, subtree: true, attributeFilter: ["class", "style", "hidden"] });
+      // Only player geometry and the body preview mode affect the native surface.
+      var observer = new MutationObserver(rect);
+      observer.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+      observer.observe(element.parentNode, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+      observer.observe(element, { attributes: true, attributeFilter: ["style"] });
       root.addEventListener("resize", rect);
       return player;
     },

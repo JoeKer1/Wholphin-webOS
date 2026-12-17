@@ -10,7 +10,6 @@ import android.media.session.PlaybackState;
 import android.os.Handler;
 import android.os.Looper;
 import androidx.media3.common.Player;
-import androidx.media3.exoplayer.ExoPlayer;
 import org.json.JSONObject;
 
 /** System transport integration. Metadata deliberately excludes stream URLs and credentials. */
@@ -51,18 +50,22 @@ final class PlaybackSession {
         artwork = bitmap;
         setInfo(info);
     }
-    void update(ExoPlayer player, boolean foreground) {
-        session.setActive(foreground && player.getPlaybackState() != Player.STATE_ENDED && player.getPlaybackState() != Player.STATE_IDLE);
+    void update(Player player, boolean foreground) {
+        update(player.getPlaybackState(), player.getCurrentPosition(), player.isCurrentMediaItemSeekable(),
+            player.getPlayWhenReady(), player.isPlaying() ? player.getPlaybackParameters().speed : 0, foreground);
+    }
+    void update(int playerState, long playerPosition, boolean seekable, boolean readyToPlay, float speed, boolean foreground) {
+        session.setActive(foreground && playerState != Player.STATE_ENDED && playerState != Player.STATE_IDLE);
         long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP;
-        if (!info.optBoolean("live") && player.isCurrentMediaItemSeekable()) actions |= PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND;
+        if (!info.optBoolean("live") && seekable) actions |= PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND;
         if (info.optBoolean("next")) actions |= PlaybackState.ACTION_SKIP_TO_NEXT;
         if (info.optBoolean("previous")) actions |= PlaybackState.ACTION_SKIP_TO_PREVIOUS;
-        int state = player.getPlaybackState() == Player.STATE_ENDED ? PlaybackState.STATE_STOPPED
-            : player.getPlaybackState() == Player.STATE_BUFFERING ? PlaybackState.STATE_BUFFERING
-            : player.getPlayWhenReady() && foreground ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
-        long position = Math.max(0, player.getCurrentPosition() + info.optLong("offset", 0));
+        int state = playerState == Player.STATE_ENDED ? PlaybackState.STATE_STOPPED
+            : playerState == Player.STATE_BUFFERING ? PlaybackState.STATE_BUFFERING
+            : readyToPlay && foreground ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+        long position = Math.max(0, playerPosition + info.optLong("offset", 0));
         session.setPlaybackState(new PlaybackState.Builder().setActions(actions)
-            .setState(state, position, player.isPlaying() && foreground ? player.getPlaybackParameters().speed : 0).build());
+            .setState(state, position, foreground ? speed : 0).build());
     }
     void deactivate() { session.setActive(false); }
     void release() { session.setActive(false); session.release(); }

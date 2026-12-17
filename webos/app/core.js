@@ -163,8 +163,8 @@
       },
       fallback,
     ];
-    var ranges =
-      "SDR|HDR10" + (options.dolbyVision ? "|DOVI|DOVIWithHDR10" : "");
+    var mkvRanges = "SDR|HDR10" + (options.hdr10BaseLayer ? "|DOVIWithHDR10Plus" : "");
+    var ranges = mkvRanges + (options.dolbyVision ? "|DOVI|DOVIWithHDR10" : "");
     base.CodecProfiles = [
       {
         Type: "Video",
@@ -210,7 +210,7 @@
         Codec: "hevc",
         Container: "-mp4,m4v",
         Conditions: [
-          condition("VideoRangeType", "SDR|HDR10", "EqualsAny", false),
+          condition("VideoRangeType", mkvRanges, "EqualsAny", false),
         ],
       },
       {
@@ -234,6 +234,58 @@
     ];
     return base;
   }
+  // Jellyfin's default is the user's selection. A static MKV on webOS
+  // opens the track flagged as default in the file instead.
+  function mkvAudioMismatch(source, audioIndex) {
+    if (!source || !/^mkv$/i.test(source.Container)) return false;
+    var selected = audioIndex == null ? source.DefaultAudioStreamIndex : audioIndex;
+    if (!Number.isInteger(selected) || selected < 0) return false;
+    var tracks = (source.MediaStreams || []).filter(function (s) {
+      return s.Type === "Audio" && !s.IsExternal;
+    });
+    var embedded = tracks.find(function (s) { return s.IsDefault; });
+    return !!embedded && embedded.Index !== selected &&
+      tracks.some(function (s) { return s.Index === selected; });
+  }
+  // Restrict audio-only conversion to the HD HEVC path verified on both TVs.
+  function audioRemux(source, audioIndex) {
+    if (!source || !/^mkv$/i.test(source.Container)) return false;
+    var streams = source.MediaStreams || [];
+    var video = streams.find(function (s) { return s.Type === "Video"; });
+    var selected = audioIndex == null ? source.DefaultAudioStreamIndex : audioIndex;
+    var audio = streams.find(function (s) {
+      return s.Type === "Audio" && !s.IsExternal && s.Index === selected;
+    });
+    return !!(video && audio && /^(dts|dca|truehd)$/i.test(audio.Codec) &&
+      /^hevc$/i.test(video.Codec) && /^(main|main 10)$/i.test(video.Profile) &&
+      video.VideoRangeType === "SDR" && video.Width > 0 && video.Width <= 1920 &&
+      video.Height > 0 && video.Height <= 1080 && !(video.Level > 123 ||
+      video.RealFrameRate > 60 || video.BitDepth > 10));
+  }
+  // LG C1 can start this HDR10 MKV path sooner with HEVC copied into TS.
+  function hdrAudioRemux(source, audioIndex) {
+    if (!source || !/^mkv$/i.test(source.Container)) return false;
+    var streams = source.MediaStreams || [],
+      selected = audioIndex == null ? source.DefaultAudioStreamIndex : audioIndex,
+      video = streams.find(function (s) { return s.Type === "Video"; });
+    return !!(video && video.VideoRangeType === "HDR10" && /^hevc$/i.test(video.Codec) &&
+      /^main 10$/i.test(video.Profile) && video.BitDepth === 10 && video.Level <= 153 &&
+      video.Width > 1920 && video.Width <= 3840 && video.Height > 0 && video.Height <= 2160 &&
+      !(video.RealFrameRate > 60) && streams.some(function (s) {
+        return s.Type === "Audio" && !s.IsExternal && s.Index === selected && /^truehd$/i.test(s.Codec);
+      }));
+  }
+  function preferTsRemux(source, audioIndex) {
+    var selected = audioIndex == null ? source.DefaultAudioStreamIndex : audioIndex;
+    var streams = source.MediaStreams || [];
+    var video = streams.find(function (s) { return s.Type === "Video"; });
+    return !!video && /^hevc$/i.test(video.Codec) && video.VideoRangeType === "SDR" &&
+      video.Width > 0 && video.Width <= 1920 && video.Height > 0 && video.Height <= 1080 &&
+      streams.some(function (s) {
+        return s.Type === "Audio" && s.Index === selected && /^aac$/i.test(s.Codec) &&
+          s.Channels > 0 && s.Channels <= 2;
+      });
+  }
   function nativePolicy(source, options, subtitleIndex) {
     if (!options.native)
       return { native: false, reason: "Compatibility mode selected" };
@@ -245,6 +297,16 @@
     var stream = ((source && source.MediaStreams) || []).find(function (entry) {
       return entry.Type === "Video";
     });
+    // Only advertise this range for a selected MKV with a verified Profile 8.1
+    // base layer. LG's MKV path can attempt HDR10 playback of that base layer.
+    if (
+      stream && String(source.Container).toLowerCase() === "mkv" &&
+      String(stream.Codec).toLowerCase() === "hevc" &&
+      stream.VideoRangeType === "DOVIWithHDR10Plus" &&
+      stream.DvProfile === 8 && stream.DvBlSignalCompatibilityId === 1
+    ) {
+      return { native: true, hdr10BaseLayer: true, reason: "Attempt HDR10 base-layer playback (Dolby Vision Profile 8.1 MKV)" };
+    }
     if (stream && /^DOVI/.test(stream.VideoRangeType || "")) {
       if (!options.dolbyVision)
         return {
@@ -412,15 +474,15 @@
     return rows;
   }
 
-  function stream(server, itemId, info, token, deviceId, forceTranscode) {
+  function stream(server, itemId, info, token, deviceId, skipDirectPlay) {
     var source = (info.MediaSources || []).filter(function (s) {
-      return (!forceTranscode && s.SupportsDirectPlay) || s.TranscodingUrl;
+      return (!skipDirectPlay && s.SupportsDirectPlay) || s.TranscodingUrl;
     })[0];
     if (!source)
       throw new Error(
         "The server could not provide a playable stream. Check transcoding permissions.",
       );
-    if (!forceTranscode && source.SupportsDirectPlay)
+    if (!skipDirectPlay && source.SupportsDirectPlay)
       return {
         source: source,
         method: "DirectPlay",
@@ -1328,6 +1390,10 @@
     query: query,
     profile: profile,
     nativePolicy: nativePolicy,
+    mkvAudioMismatch: mkvAudioMismatch,
+    audioRemux: audioRemux,
+    hdrAudioRemux: hdrAudioRemux,
+    preferTsRemux: preferTsRemux,
     playbackInfo: playbackInfo,
     stream: stream,
     neighbor: neighbor,

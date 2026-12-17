@@ -972,3 +972,60 @@ test("media segments accept valid intro/outro ticks and clamp to runtime", () =>
   ]}, 100), [{type: 'Intro', start: 10, end: 20}, {type: 'Outro', start: 90, end: 100}]);
   assert.deepEqual(C.mediaSegments(null), []);
 });
+
+test("LG compares Jellyfin's chosen MKV audio with the file default", () => {
+  const source = {Container: "MKV", DefaultAudioStreamIndex: 3, MediaStreams: [
+    {Type: "Video", Index: 1, Codec: "hevc", IsDefault: true},
+    {Type: "Audio", Index: 2, Codec: "aac", Channels: 6, IsDefault: true},
+    {Type: "Audio", Index: 3, Codec: "aac", Channels: 2, IsDefault: false},
+  ]};
+  assert.equal(C.mkvAudioMismatch(source), true);
+  assert.equal(C.mkvAudioMismatch(source, 3), true);
+  assert.equal(C.mkvAudioMismatch(source, 2), false);
+  assert.equal(C.mkvAudioMismatch({...source, Container: "mp4"}), false);
+  assert.equal(C.mkvAudioMismatch({...source, DefaultAudioStreamIndex: -1}), false);
+  assert.equal(C.mkvAudioMismatch({...source, DefaultAudioStreamIndex: 2}), false);
+  source.MediaStreams[1].IsDefault = false;
+  assert.equal(C.mkvAudioMismatch(source), false);
+});
+test("LG fast TS remux stays limited to HD SDR HEVC with selected stereo AAC", () => {
+  const video = {Type: "Video", Codec: "hevc", VideoRangeType: "SDR", Width: 1920, Height: 1080};
+  const source = {DefaultAudioStreamIndex: 3, MediaStreams: [video,
+    {Type: "Audio", Index: 2, Codec: "aac", Channels: 6},
+    {Type: "Audio", Index: 3, Codec: "aac", Channels: 2}]};
+  assert.equal(C.preferTsRemux(source), true);
+  assert.equal(C.preferTsRemux(source, 2), false);
+  for (const override of [{Width: 3840}, {VideoRangeType: "HDR10"}, {Codec: "h264"}]) {
+    source.MediaStreams[0] = {...video, ...override};
+    assert.equal(C.preferTsRemux(source), false);
+  }
+});
+
+test("HD audio conversion follows the selected stream and excludes HDR and unsupported video", () => {
+  const video = { Type: "Video", Codec: "hevc", Profile: "Main 10", VideoRangeType: "SDR",
+    Width: 1920, Height: 800, Level: 120, BitDepth: 10 };
+  const audio = {Type: "Audio", Index: 2, Codec: "dts"};
+  const source = { Container: "mkv", DefaultAudioStreamIndex: 2,
+    MediaStreams: [video, audio, { Type: "Audio", Index: 3, Codec: "aac" }] };
+  assert.equal(C.audioRemux(source), true);
+  assert.equal(C.audioRemux(source, 3), false);
+  audio.Codec = "truehd";
+  assert.equal(C.audioRemux(source), true);
+  for (const change of [{Width:3840}, {VideoRangeType:"HDR10"}, {BitDepth:12}, {Codec:"av1"}]) {
+    source.MediaStreams[0] = {...video, ...change};
+    assert.equal(C.audioRemux(source), false);
+  }
+});
+
+test("LG UHD TS path requires HDR10 Main 10 MKV and selected embedded TrueHD", () => {
+  const video = {Type:"Video", Codec:"hevc", VideoRangeType:"HDR10", Profile:"Main 10",
+    BitDepth:10, Level:150, Width:3840, Height:2160};
+  const audio = {Type:"Audio", Index:1, Codec:"truehd"};
+  const source = {Container:"mkv", DefaultAudioStreamIndex:1, MediaStreams:[video, audio]};
+  assert.equal(C.hdrAudioRemux(source), true);
+  assert.equal(C.hdrAudioRemux(source, 2), false);
+  assert.equal(C.hdrAudioRemux({...source, Container:"mp4"}), false);
+  assert.equal(C.hdrAudioRemux({...source, MediaStreams:[video, {...audio, IsExternal:true}]}), false);
+  for (const change of [{Width:4096}, {VideoRangeType:"DOVI"}, {Level:156}, {BitDepth:12}, {Codec:"av1"}])
+    assert.equal(C.hdrAudioRemux({...source, MediaStreams:[{...video,...change}, audio]}), false);
+});

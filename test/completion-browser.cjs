@@ -4,6 +4,8 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
  const browser = await chromium.launch({headless: true, ...(process.env.CHROMIUM_PATH ? {executablePath: process.env.CHROMIUM_PATH} : {})});
  try {for (const platform of ['webos', 'tizen', 'firetv']) {
   const page = await browser.newPage({viewport: {width: 1920, height: 1080}}), errors = [], requests = [], played = {}, progress = {};
+  let releaseStop;
+  const stopGate = new Promise(resolve => { releaseStop = resolve; });
   let failFollowing = true, followingCalls = 0;
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/webapis/webapis.js', r => r.fulfill({body: ''}));
@@ -14,7 +16,12 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   await page.route('https://jellyfin.test/**', async r => {
    const u = new URL(r.request().url()), body = r.request().postDataJSON();
    requests.push({path: u.pathname, method: r.request().method(), body}); let json = {Items: []};
-   if (u.pathname.endsWith('/Resume')) json = {Items: [show]};
+   if (u.pathname === '/MediaSegments/e2') json = {Items: [
+    {Type:'Outro', StartTicks:17720000000, EndTicks:17820000000},
+    {Type:'Outro', StartTicks:17950000000, EndTicks:18000000000},
+   ]};
+   else if (u.pathname === '/MediaSegments/e3') json = {Items: [{Type:'Intro',StartTicks:0,EndTicks:100000000}]};
+   else if (u.pathname.endsWith('/Resume')) json = {Items: [show]};
    else if (u.pathname === '/Shows/show/Seasons') json = {Items: [season]};
    else if (u.pathname === '/Users/user/Items' && u.searchParams.get('ParentId') === 'season') json = {Items: ['e1', 'e2', 'e3'].map(episode), TotalRecordCount: 3};
    else if (u.pathname === '/Users/user/Items/show') json = show;
@@ -26,6 +33,7 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
    } else if (/\/Items\/e\d\/PlaybackInfo$/.test(u.pathname)) {
     const id = u.pathname.split('/')[2]; json = {PlaySessionId: 'session-' + id, MediaSources: [{...source(id), SupportsDirectPlay: false, TranscodingUrl: '/Videos/' + id + '/master.m3u8'}]};
    } else if (u.pathname === '/Sessions/Playing/Stopped') {
+    if (body.ItemId === 'e2') await stopGate;
     if (body.ItemId === 'e1') return r.fulfill({status: 503, body: ''});
     if (body.PositionTicks >= 18000000000) played[body.ItemId] = true;
     progress[body.ItemId] = played[body.ItemId] ? 0 : body.PositionTicks;
@@ -65,10 +73,27 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   assert.equal(await page.locator('.card[data-item=e1] .watched-badge').count(), 1);
   assert.equal(await page.locator('.episode-browser-actions').getByRole('button', {name: 'Mark as unwatched', exact: true, includeHidden: true}).count(), 1, 'Selected episode actions refresh too');
   const endedIndex = requests.findIndex(r => r.path === '/Sessions/Playing/Stopped' && r.body.ItemId === 'e1'), nextIndex = requests.findIndex(r => r.path === '/Sessions/Playing' && r.body.ItemId === 'e2'); assert.ok(endedIndex < nextIndex);
+  await page.evaluate(() => {
+   localStorage.setItem('wholphin-playback-options:https://jellyfin.test:user', JSON.stringify({autoplay:true,stillWatching:0,countdown:30}));
+   const v=document.querySelector('#video');v._time=1774;v.dispatchEvent(new Event('timeupdate'));
+  });
+  await page.waitForSelector('#skip-segment:not([hidden])');
+  assert.equal(await page.locator('#up-next').isHidden(),true,'Nonterminal credits keep the skip prompt');
+  await wait(()=>requests.some(r=>r.path==='/MediaSegments/e3'));
+  assert.equal(requests.some(r=>r.path==='/Items/e3/PlaybackInfo'&&r.body),false,'Preparation must not start the decoder or encoder');
+  await page.locator('#video').evaluate(v=>{v._time=1786;v.dispatchEvent(new Event('timeupdate'));});
+  assert.equal(await page.locator('#up-next').isHidden(),true,'Post-credits scene stays unobstructed');
+  await page.locator('#video').evaluate(v=>{v._time=1796;v.dispatchEvent(new Event('timeupdate'));});
+  await page.waitForSelector('#up-next:not([hidden])');
   // Skipping a partially watched episode must not mark it complete.
   await page.locator('#video').evaluate(v => {v.currentTime = 100; v.dispatchEvent(new Event('timeupdate'));});
   if (platform === 'firetv') await page.locator('#video').evaluate(v => v.dispatchEvent(new CustomEvent('ember-media-command', {detail: {action: 'next'}})));
   else await page.locator('#next-video').click();
+  await page.waitForFunction(()=>document.querySelector('#video').src.includes('/Videos/e3/'));
+  await page.waitForSelector('#skip-segment:not([hidden])');
+  assert.equal(starts().length,2,'Decoder starts while the old stop is pending, reports remain ordered');
+  assert.equal(requests.filter(r=>r.path==='/MediaSegments/e3').length,1,'Reuse prepared markers');
+  releaseStop();
   await wait(() => starts().length === 3);
   assert.equal(starts()[2].body.ItemId, 'e3'); assert.ok(!played.e2);
   assert.equal(requests.filter(r => r.path === '/Users/user/PlayedItems/e2' && r.method === 'POST').length, 0);

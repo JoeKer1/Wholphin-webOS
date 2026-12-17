@@ -16,7 +16,7 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
    await page.addInitScript(()=>localStorage.setItem('wholphin-session',JSON.stringify({server:'https://jellyfin.test',user:'user',token:'token',name:'Joe'})));
    await page.goto(pathToFileURL(path.resolve('dist',platform,'index.html')).href);
    await page.locator('nav [data-nav=movies]').waitFor();
-   assert.deepEqual(await page.locator('nav button').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('aria-label'))), ['Search','Home','Movies','TV','Anime','Kids TV','Live TV','Favorites','Collections','Discover','Settings']);
+   assert.deepEqual(await page.locator('nav button').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('aria-label'))), ['Search','Home','Movies','TV','Anime','Kids TV','Live TV','Favorites','Collections','Discover',...(platform==='firetv'?['Requests']:[]),'Watch Together','Settings']);
    await page.locator('nav [data-nav=movies]').click();
    const firstTab = page.locator('.tv-library-tabs button').first();
    await firstTab.waitFor();

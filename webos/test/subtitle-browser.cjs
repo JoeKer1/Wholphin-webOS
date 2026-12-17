@@ -107,6 +107,17 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       return route.fulfill({ json });
     });
     await page.addInitScript(() => {
+      const start = window.setInterval, stop = window.clearInterval;
+      window.subtitleTimers = new Set();
+      window.setInterval = function (fn, delay, ...args) {
+        const id = start(fn, delay, ...args);
+        if (fn.name === "renderSubtitleOverlay") subtitleTimers.add(id);
+        return id;
+      };
+      window.clearInterval = function (id) {
+        subtitleTimers.delete(id);
+        stop(id);
+      };
       // Exercise explicit server-rendering opt-out and its fallback path.
       localStorage.setItem("wholphin-subtitle-appearance:https://jellyfin.test:user", JSON.stringify({enabled:false,delay:5}));
       localStorage.setItem(
@@ -262,6 +273,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       /Hello & <img/,
     );
     assert.equal(await page.locator("#subtitle-overlay img").count(), 0);
+    assert.equal(await page.evaluate(() => subtitleTimers.size), 0);
+    await page.locator("#video").evaluate(v => v.play());
+    assert.equal(await page.evaluate(() => subtitleTimers.size), 1);
+    await page.locator("#video").evaluate(v => v.pause());
+    assert.equal(await page.evaluate(() => subtitleTimers.size), 0);
     assert.equal(await page.evaluate(() => window.subtitleXSS), undefined);
     assert.equal(
       await page

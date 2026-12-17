@@ -24,7 +24,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       tvDevice = null,
       denyStats = false,
       serveText = false,
-      audioCodec = null;
+      audioCodec = null,
+      dolbyProfile;
     function item() {
       return {
         Id: "movie",
@@ -55,6 +56,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
             Level: 153,
             BitDepth: 10,
             VideoCodecTag: "dvh1",
+            DvProfile: dolbyProfile,
+            DvBlSignalCompatibilityId: dolbyProfile === 8 ? 1 : undefined,
           },
           {
             Type: "Audio",
@@ -99,7 +102,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
           tvDevice = (req.headers().authorization.match(/DeviceId="([^"]+)"/) ||
             [])[1];
           sessionId = "play-" + requests.length;
-          const direct = native && container === "mp4" && body.EnableDirectPlay;
+          const hybrid = range === "DOVIWithHDR10Plus" &&
+            body.DeviceProfile.CodecProfiles.some(profile => profile.Container === "-mp4,m4v" &&
+              profile.Conditions.some(rule => rule.Value.includes("DOVIWithHDR10Plus")));
+          const direct = native && (container === "mp4" || hybrid) && body.EnableDirectPlay;
           stats = direct
             ? null
             : {
@@ -414,6 +420,22 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       infos().at(-1).body.DeviceProfile.Name,
       "Ember (H.264 / AAC)",
     );
+    await stopped();
+    range = "DOVIWithHDR10Plus";
+    dolbyProfile = 8;
+    audioCodec = "eac3";
+    await play();
+    request = infos().at(-1).body;
+    assert.equal(request.MediaSourceId, "source");
+    assert.equal(request.EnableDirectPlay, true);
+    text = await info();
+    assert.ok(text.includes("Direct play"));
+    assert.ok(text.includes("Attempt HDR10 base-layer playback"));
+    await stopped();
+    dolbyProfile = undefined;
+    audioCodec = null;
+    await play();
+    assert.equal(infos().at(-1).body.DeviceProfile.Name, "Ember (H.264 / AAC)");
     await stopped();
     container = "mp4";
     range = "DOVIWithEL";

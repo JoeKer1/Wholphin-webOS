@@ -111,3 +111,22 @@ test('Experimental DV7 conversion requires opt-in, eligible hardware, and an eli
  movie.MediaStreams[0].DvProfile=undefined;
  assert.equal(F.policy(movie,selected,-1,enabled).native,false);
 });
+
+test('mpv opts in to SDR file playback and advertises software audio without relaxing video bounds', () => {
+  const file = {...structuredClone(source), Container:'mkv', Protocol:'File'};
+  const hardware = {...caps, mpv:true, videoRanges:['SDR','HDR10']};
+  const options = {native:true, engine:'mpv'};
+  assert.equal(F.policy(file, options, 15, hardware).mpv, true);
+  assert.equal(F.policy(file, options, 22, hardware).mpv, true);
+  assert.equal(F.policy(file, {native:true}, 15, hardware).mpv, undefined);
+  assert.equal(F.policy(file, {...options, native:false}, 15, hardware).native, false);
+  assert.equal(F.policy(file, options, 15, caps).mpv, undefined);
+  assert.equal(F.policy({...file, IsRemote:true}, options, 15, hardware).mpv, undefined);
+  assert.equal(F.policy({...file, Container:'m3u8'}, options, 15, hardware).mpv, undefined);
+  const profile = F.profile(hardware, C.profile(), file, true);
+  assert.ok(profile.DirectPlayProfiles[0].AudioCodec.split(',').includes('dts'));
+  assert.ok(profile.CodecProfiles.find(c => c.Codec === 'hevc').Conditions.some(c => c.Property === 'Width' && c.Value === '3840'));
+  file.MediaStreams[0].VideoRangeType = 'HDR10';
+  assert.equal(F.policy(file, options, 15, hardware).mpv, undefined);
+  assert.equal(F.policy(file, options, 15, hardware).native, true);
+});

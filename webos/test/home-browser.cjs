@@ -29,11 +29,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       Type: "Movie",
       ImageTags: { Primary: "tag" },
       Overview: "An item description.",
+      BackdropImageTags: ["version1"],
     });
     const movies = Array.from({ length: 24 }, (_, i) =>
       item("movie" + i, "Movie " + i),
     );
     let nextFails = true,
+      emptyProgress = false,
       failViews = false,
       releaseMovies;
     const moviesGate = new Promise((resolve) => {
@@ -63,13 +65,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       }
       if (u.pathname.endsWith("/Resume")) {
         await route.fulfill({
-          json: { Items: [item("resume", "Resume movie")] },
+          json: { Items: emptyProgress ? [] : [item("resume", "Resume movie")] },
         });
         return;
       }
       if (u.pathname === "/Shows/NextUp") {
         await route.fulfill(
-          nextFails
+          emptyProgress ? { json: { Items: [] } } : nextFails
             ? { status: 503, body: "Unavailable" }
             : { json: { Items: [item("next", "Next episode")] } },
         );
@@ -87,6 +89,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
               ? movies
               : [item("tvitem", "TV show")],
         });
+        return;
+      }
+      if (u.pathname === "/Users/user/Items/movie2") {
+        await route.fulfill({ json: movies[2] });
         return;
       }
       if (u.pathname.endsWith("/Items")) {
@@ -310,6 +316,27 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       0,
       "Home choices persist per account",
     );
+    const refresh = () => page.evaluate(() => document.querySelector("main").refreshPlaybackRows());
+    const progress = page.locator('[data-row="continue"]');
+    emptyProgress = true;
+    await refresh();
+    await progress.waitFor({ state: "hidden" });
+    emptyProgress = false;
+    await refresh();
+    await progress.locator('[data-item="resume"]').waitFor({ state: "attached" });
+    assert.equal(await progress.isVisible(), true);
+    await movieRow.locator(".card").first().focus();
+    await page.keyboard.press("ArrowRight");
+    const prefetch = page.waitForResponse(r => r.url().endsWith("/Users/user/Items/movie2"));
+    await page.keyboard.press("ArrowRight");
+    await prefetch;
+    await page.waitForFunction(() => document.querySelector("#backdrop").src.includes("/movie2/"));
+    await page.keyboard.press("Enter");
+    await page.locator("main.movie-detail .actions button").first().waitFor();
+    assert.equal(calls.filter(c => c.path === "/Users/user/Items/movie1").length, 0);
+    assert.equal(calls.filter(c => c.path === "/Users/user/Items/movie2").length, 1);
+    assert.equal(images.filter(p => p.endsWith("/movie2/Images/Backdrop")).length, 1);
+    assert.equal(await page.locator("#backdrop").isVisible(), true);
     assert.deepEqual(errors, []);
     console.log(
       "PASS: per-library rows, independent failures and retries, slow-row isolation, lazy poster requests, stable sidebar, immediate labels, account-scoped Home options and offline library cache",

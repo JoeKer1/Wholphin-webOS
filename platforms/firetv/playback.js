@@ -29,14 +29,23 @@
       video && String(video.Codec).toLowerCase() === "hevc" && Number(video.DvProfile) === 7 &&
       video.VideoRangeType === "DOVIWithEL" && /^(mkv|mp4|m4v)$/.test(source.Container || ""));
   }
+  var mpvAudio = "aac,mp3,mp2,flac,opus,vorbis,ac3,eac3,dts,truehd,alac,pcm_s16le,pcm_s24le";
+  var mpvContainers = "mkv,mp4,m4v,mov,webm";
+
   function policy(source, options, index, caps) {
     if (!options.native) return { native: false, reason: "Compatibility mode selected" };
     var video = ((source && source.MediaStreams) || []).find(function (s) { return s.Type === "Video"; }),
       support = video && (caps.videos || []).find(function (v) { return v.codec === String(video.Codec).toLowerCase(); }),
       text = subtitle(source, index);
-    if (!support || !(caps.audio || []).length) return { native: false, reason: "No matching device decoder capability" };
-    var range = video.VideoRangeType || (video.VideoRange === "HDR" || video.BitDepth > 8 ? "UnknownHDR" : "SDR");
+    var range = video && (video.VideoRangeType || (video.VideoRange === "HDR" || video.BitDepth > 8 ? "UnknownHDR" : "SDR"));
     if ((caps.blockedRanges || []).indexOf(range) >= 0) return {native: false, reason: "This HDR format is disabled on this device"};
+    if (options.engine === "mpv" && caps.mpv && support && range === "SDR" &&
+        !source.IsRemote && (!source.Protocol || source.Protocol === "File") &&
+        mpvContainers.split(",").indexOf(String(source.Container || "").toLowerCase()) >= 0 &&
+        nativeSubtitle(source, index == null ? -1 : index)) {
+      return { native: true, mpv: true, reason: "mpv selected for SDR direct play" };
+    }
+    if (!support || !(caps.audio || []).length) return { native: false, reason: "No matching device decoder capability" };
     var convert = convertsProfile7(source, video, caps);
     if ((caps.videoRanges || ["SDR"]).indexOf(range) < 0 && !hdr10Fallback(video, caps) && !convert)
       return { native: false, reason: "Video range is not supported by the connected display" };
@@ -45,7 +54,7 @@
     if (convert) return {native: true, convertProfile7: true, reason: "Experimental Dolby Vision 7 → 8.1"};
     return { native: true, reason: hdr10Fallback(video, caps) ? "HDR10-compatible HEVC base layer (Media3)" : (caps.deviceName || "Fire TV") + " device decoder and audio-route negotiation" };
   }
-  function profile(caps, fallback, source) {
+  function profile(caps, fallback, source, mpv) {
     var videos = (caps.videos || []).filter(function (v) { return ["h264", "hevc", "vp9", "av1"].indexOf(v.codec) >= 0; }),
       audio = (caps.audio || []).filter(function (a) { return ["aac", "mp3", "flac", "opus", "vorbis", "ac3", "eac3"].indexOf(a) >= 0; }),
       channels = Math.max(2, Math.min(6, Number(caps.maxAudioChannels) || 2));
@@ -84,6 +93,14 @@
       AudioCodec: audio.filter(function (a) { return ["aac", "ac3", "eac3"].indexOf(a) >= 0; }).join(",") || "aac",
       Protocol: "hls", Context: "Streaming", MaxAudioChannels: String(channels), MinSegments: 1, BreakOnNonKeyFrames: true });
     fallback.SubtitleProfiles = Object.keys(sidecar).map(function (codec) { return { Format: codec, Method: "External" }; }).concat(embedded.map(function (codec) { return { Format: codec, Method: "Embed" }; })).concat(fallback.SubtitleProfiles);
+    if (mpv) {
+      // Keep the same video decoder bounds. mpv can decode additional audio codecs and downmix.
+      fallback.Name = "Ember Android mpv";
+      fallback.DirectPlayProfiles[0].Container = mpvContainers;
+      fallback.DirectPlayProfiles[0].AudioCodec = mpvAudio;
+      fallback.CodecProfiles = fallback.CodecProfiles.filter(function (entry) { return entry.Type !== "VideoAudio"; });
+      fallback.CodecProfiles.push({ Type: "VideoAudio", Codec: mpvAudio, Conditions: [condition("AudioChannels", 8)] });
+    }
     return fallback;
   }
   function tracks(selected, metadata, audioIndex, subtitleIndex, cues, nativeMode, context) {

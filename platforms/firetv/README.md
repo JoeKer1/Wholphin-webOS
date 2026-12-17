@@ -67,3 +67,15 @@ Now Playing includes title, episode subtitle, artwork fetched with the active Je
 Android TV Watch Next receives up to 12 resumable videos for the active profile when Home loads and after playback stops. Cards resume from Jellyfin's current bookmark. Switching profiles or signing out clears published cards; a launcher link waits for its matching profile instead of bypassing profile selection. Android TV providers and launcher support vary, especially on DIRECTV and Fire TV. Playback information shows provider synchronization status; successful synchronization does not establish that the launcher displays a row.
 
 Playback information updates native buffer depth, player state, dropped/rendered frame counts, rebuffer count/time, decoder names, selected audio format/channels, and video frame rate while the panel is open. These describe Media3's native playback, not measured receiver output or HDMI passthrough.
+
+## Experimental mpv playback
+
+On DIRECTV Android TV and Fire TV, open **Settings → Device → Playback mode → mpv (experimental)**. The choice is saved per profile. mpv handles eligible SDR direct-play files, including embedded ASS/SSA subtitles and fonts. Its audio decoder can handle additional formats such as DTS and TrueHD and downmix them when needed. Media3 handles HDR, Live TV, server-converted streams, and automatic Compatibility retry. **Options → Playback info** shows when mpv is active.
+
+The APK links the native libraries from [Wholphin extensions v0.2.4](https://github.com/damontecres/wholphin-extensions/tree/v0.2.4/wholphin-mpv), including [mpv](https://github.com/mpv-player/mpv), FFmpeg and libass. The upstream repository contains the corresponding build scripts and dependency revisions. The extension includes ARM 32-bit, ARM 64-bit and x86-64 libraries.
+
+For local builds, get the v0.2.4 release AAR from [upstream GitHub Packages](https://github.com/damontecres/wholphin-extensions/packages) or extract it from the [tagged upstream CI build](https://github.com/damontecres/wholphin-extensions/actions/runs/34638348625). Use the release AAR at `wholphin-mpv/build/outputs/aar/wholphin-mpv-release.aar` inside the CI archive. Put it at `platforms/firetv/app/libs/wholphin-mpv-release.aar` or set `EMBER_MPV_AAR` to its absolute path. Gradle verifies its SHA-256 before building.
+
+```text
+5a3853dc64f2938bbfbb635f92261d0a9f4587f60fc82c31b0a69a39d5da6432
+```

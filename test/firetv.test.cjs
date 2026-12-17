@@ -73,6 +73,7 @@ test('Fire TV native view follows preview geometry and exposes only a real seeka
 });
 test('Fire TV HTTP artwork uses local blobs, releases them, and ignores replaced requests',async()=>{
  const {context:c}=fixture(), pending=[], released=[];
+ c.AbortController=AbortController;
  c.fetch=(url,options)=>new Promise(resolve=>pending.push({url,options,resolve}));
  c.URL={createObjectURL:()=> 'blob:artwork',revokeObjectURL:url=>released.push(url)};
  const listeners={},img={addEventListener:(t,f)=>listeners[t]=f,removeEventListener:t=>delete listeners[t],dispatchEvent(){}};
@@ -83,6 +84,7 @@ test('Fire TV HTTP artwork uses local blobs, releases them, and ignores replaced
  assert.equal(img.src,'blob:artwork');listeners.load();assert.deepEqual(released,['blob:artwork']);
  c.EmberPlatform.loadImage(img,'http://lan.test/old');
  c.EmberPlatform.loadImage(img,'https://secure.test/new');
+ assert.equal(pending[1].options.signal.aborted,true);
  pending[1].resolve({ok:true,blob:async()=>({})});
  await new Promise(r=>setImmediate(r));
  assert.equal(img.src,'https://secure.test/new');
@@ -136,4 +138,23 @@ test('Fire TV media key forwarding retains key release and repeat state',()=>{
  assert.equal(keys[0].type,'keydown');assert.equal(keys[0].repeat,true);
  assert.equal(keys[1].type,'keyup');assert.equal(keys[1].repeat,false);
  assert.equal(keys[2].type,'keydown');assert.equal(keys[2].keyCode,179);
+});
+test('Native errors release pending commands and loading another source resets video dimensions', async () => {
+ const f=fixture();
+ f.context.setTimeout=setTimeout;
+ f.context.clearTimeout=clearTimeout;
+ f.p.src='https://media.test/movie';
+ f.p.load();
+ f.receive('loadedmetadata',{width:1920,height:1080});
+ const play=f.p.play(), tracks=f.p.selectTracks({subtitle:1});
+ f.p.currentTime=10;
+ f.receive('error',{width:1920,height:1080});
+ await Promise.all([play,tracks,f.p.play()].map(job=>assert.rejects(job,/playback failed/)));
+ assert.equal(f.p.readyState,0);
+ assert.equal(f.p.seeking,false);
+ f.p.src='https://media.test/next';
+ f.p.load();
+ assert.equal(f.p.videoWidth,0);
+ assert.equal(f.p.videoHeight,0);
+ assert.equal(f.p.error,null);
 });

@@ -38,6 +38,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       ...film("ep1", "An episode"),
       Type: "Episode",
       SeriesId: "s1",
+      SeasonId: "season1",
     };
     const members = [
       movie,
@@ -65,6 +66,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
           Items: [{ Id: "library", Name: "Movies", CollectionType: "movies" }],
         };
       else if (u.pathname.endsWith("/Latest")) data = [movie, series, episode];
+      else if (u.pathname === "/Shows/s1/Seasons")
+        data = { Items: [1, 2].map(n => ({
+          Id: "season" + n, Name: "Season " + n, IndexNumber: n, Type: "Season",
+        })) };
       else if (u.pathname.endsWith("/PlaybackInfo"))
         data = {
           MediaSources: [
@@ -98,7 +103,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
         u.pathname === "/Users/user/Items" &&
         u.searchParams.has("ParentId")
       ) {
-        if (u.searchParams.get("ParentId") === "col2") {
+        if (u.searchParams.get("ParentId") === "season1") data = { Items: [episode] };
+        else if (u.searchParams.get("ParentId") === "col2") {
           data = {
             Items: [film("second", "Another collection movie")],
             TotalRecordCount: 1,
@@ -245,6 +251,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     );
     await page.locator("nav [data-nav=home]").click();
     await page.locator('#main .card[data-item="ep1"]').first().click();
+    await page.locator('.season-browser .episode-browser-rail [data-item="ep1"]').waitFor();
+    await page.locator("nav [data-nav=home]").click();
+    await page.locator('#main .card[data-item="s1"]').first().click();
     await page.locator(".detail-related").scrollIntoViewIfNeeded();
     await page.waitForFunction(() =>
       document.querySelector('[data-row-key="similar:s1"] .card'),
@@ -254,7 +263,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     assert.equal(
       requests.some((r) => r.path === "/Items/ep1/Similar"),
       false,
-      "Episodes use show-level recommendations",
+      "Episodes open their season and recommendations belong to the show",
     );
     await page.locator("nav [data-nav=home]").click();
     failMembership = true;

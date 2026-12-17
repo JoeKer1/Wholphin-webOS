@@ -6,9 +6,12 @@
       ready = false,
       paused = true,
       wantPlay = false,
+      nativePlaying = false,
       clock = 0,
       duration = NaN,
       seeking = false,
+      queuedSeek = null,
+      directMkv = false,
       error = null,
       pending = [],
       lastRect = "";
@@ -26,9 +29,12 @@
         job.reject(reason);
       });
     }
-    function fail() {
+    function fail(reason) {
       ready = false;
-      error = { code: 4, message: "Samsung playback failed." };
+      // AVPlay also reports transport and cancellation errors. Only explicit
+      // format failures should influence the next playback decision.
+      var unsupported = /^PLAYER_ERROR_NOT_SUPPORTED_(FORMAT|VIDEO_CODEC|AUDIO_CODEC)$/.test(reason);
+      error = { code: unsupported ? 4 : 0, message: "Samsung playback failed." };
       rejectPending(new Error(error.message));
       emit("error");
     }
@@ -37,7 +43,9 @@
       ready = false;
       paused = true;
       wantPlay = false;
+      nativePlaying = false;
       seeking = false;
+      queuedSeek = null;
       lastRect = "";
       rejectPending(new Error("Playback cancelled."));
       try {
@@ -78,9 +86,18 @@
         lastRect = key;
       } catch (_) {}
     }
-    function start() {
+    function syncPlayback() {
       if (!ready || seeking) return;
       if (!wantPlay) {
+        if (nativePlaying) {
+          try {
+            av.pause();
+            nativePlaying = false;
+          } catch (_) {
+            fail();
+            return;
+          }
+        }
         var waiting = pending;
         pending = [];
         waiting.forEach(function (job) {
@@ -89,7 +106,8 @@
         return;
       }
       try {
-        av.play();
+        if (!nativePlaying) av.play();
+        nativePlaying = true;
         paused = false;
         syncRect();
         emit("play");
@@ -115,17 +133,19 @@
         av.setListener({
           oncurrentplaytime: function (ms) {
             if (token !== generation) return;
+            if (seeking) return;
             clock = ms / 1000;
             syncRect();
             emit("timeupdate");
           },
           onstreamcompleted: function () {
             if (token !== generation) return;
+            nativePlaying = false;
             paused = true;
             emit("ended");
           },
-          onerror: function () {
-            if (token === generation) fail();
+          onerror: function (reason) {
+            if (token === generation) fail(reason);
           },
           onbufferingstart: function () {
             if (token === generation) emit("waiting");
@@ -149,17 +169,27 @@
               duration = av.getDuration() / 1000;
             }
             emit("loadedmetadata");
-            if (pending.length) start();
+            if (pending.length) syncPlayback();
           },
-          function () {
-            if (token === generation) fail();
+          function (reason) {
+            if (token === generation) fail(reason);
           },
         );
       } catch (_) {
         if (token === generation) fail();
       }
     }
+    function videoDimension(key) {
+      if (!ready) return 0;
+      try {
+        var stream = av.getCurrentStreamInfo().find(function (track) { return track.type === "VIDEO"; });
+        return Number(JSON.parse(stream.extra_info)[key]) || 0;
+      } catch (_) { return 0; }
+    }
     var player = {
+      setDirectContainer: function (container) {
+        directMkv = /^mkv$/i.test(container);
+      },
       style: element.style,
       load: load,
       play: function () {
@@ -170,16 +200,12 @@
           }
           wantPlay = true;
           pending.push({ resolve: resolve, reject: reject });
-          start();
+          syncPlayback();
         });
       },
       pause: function () {
         wantPlay = false;
-        if (ready && !paused && !seeking) {
-          try {
-            av.pause();
-          } catch (_) {}
-        }
+        syncPlayback();
         paused = true;
         emit("pause");
       },
@@ -204,36 +230,74 @@
           return clock;
         },
         set: function (seconds) {
-          if (!ready || seeking || !Number.isFinite(seconds)) return;
-          var token = generation;
-          seeking = true;
-          try {
-            av.seekTo(
-              Math.max(0, Math.round(seconds * 1000)),
-              function () {
-                if (token !== generation) return;
-                clock = seconds;
-                seeking = false;
-                emit("seeked");
-                emit("timeupdate");
-                if (pending.length) start();
-              },
-              function () {
-                if (token !== generation) return;
-                seeking = false;
-                emit("seeked");
-                if (pending.length) start();
-              },
-            );
-          } catch (_) {
-            seeking = false;
+          if (!ready || !Number.isFinite(seconds)) return;
+          seconds = Math.max(0, seconds);
+          if (seeking) {
+            queuedSeek = seconds;
+            return;
           }
+          var token = generation, firstLanding = null, restoring = false;
+          function finishSeek(success) {
+            if (token !== generation || !ready) return;
+            if (success) {
+              var landed = seconds;
+              try {
+                var ms = av.getCurrentTime();
+                if (Number.isFinite(ms) && ms >= 0) landed = ms / 1000;
+              } catch (_) {}
+              clock = landed;
+            }
+            seeking = false;
+            if (queuedSeek != null) {
+              var next = queuedSeek;
+              queuedSeek = null;
+              player.currentTime = next;
+              return;
+            }
+            // AVPlay snaps in the direction of travel on long-GOP MKVs.
+            // Compare both neighbouring frames. If reversing was worse,
+            // return once to the first side. Never retry a queued target.
+            if (success && directMkv && Number.isFinite(duration) && !restoring) {
+              var miss = Math.abs(clock - seconds);
+              if (firstLanding == null && miss > 5) {
+                firstLanding = clock;
+                requestSeek();
+                return;
+              }
+              if (firstLanding != null && miss > Math.abs(firstLanding - seconds) + 0.25 &&
+                  (firstLanding - seconds) * (clock - seconds) < 0) {
+                restoring = true;
+                requestSeek();
+                return;
+              }
+            }
+            if (pending.length || (!wantPlay && nativePlaying)) syncPlayback();
+            if (token !== generation) return;
+            emit("seeked");
+            if (success) emit("timeupdate");
+          }
+          function requestSeek() {
+            seeking = true;
+            try {
+              av.seekTo(
+                Math.round(seconds * 1000),
+                function () { finishSeek(true); },
+                function () { finishSeek(false); },
+              );
+            } catch (_) {
+              finishSeek(false);
+            }
+          }
+          requestSeek();
         },
       },
       duration: {
         get: function () {
           return duration;
         },
+      },
+      readyState: {
+        get: function () { return ready ? 4 : 0; },
       },
       paused: {
         get: function () {
@@ -252,12 +316,12 @@
       },
       videoWidth: {
         get: function () {
-          return 0;
+          return videoDimension("Width");
         },
       },
       videoHeight: {
         get: function () {
-          return 0;
+          return videoDimension("Height");
         },
       },
       seekable: {
@@ -312,11 +376,11 @@
         },
       });
     });
-    new MutationObserver(syncRect).observe(document.body, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: ["class", "style", "hidden"],
-    });
+    // Only player geometry and the body preview mode affect the native surface.
+    var observer = new MutationObserver(syncRect);
+    observer.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+    observer.observe(element.parentNode, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    observer.observe(element, { attributes: true, attributeFilter: ["style"] });
     root.addEventListener("resize", syncRect);
     return player;
   };

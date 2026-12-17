@@ -2,7 +2,7 @@
 
 Ember is an unofficial, experimental Jellyfin client for LG webOS, Samsung Tizen and Android-based Fire TV devices, inspired by [Wholphin for Android TV](https://github.com/damontecres/Wholphin). This repository contains the standalone TV implementation; it does not require an Android build or a Jellyfin Web deployment.
 
-Current version: **0.2.97**. Developed for an LG C1 running webOS 6.5; Samsung Q6FN / Tizen 4.0 installation and startup are also confirmed. Android-based Fire TV devices use Media3 1.11.1 with device-derived Direct Play profiles, native subtitle support and compatibility fallback. Direct Play has been validated on Fire TV hardware, including HDR10 on a supported display. Other models and media combinations remain under testing. This is not affiliated with or an official release of Wholphin, Jellyfin, LG, Samsung, or Amazon, and does not have feature parity with Android Wholphin.
+Current version: **0.2.119**. Developed for an LG C1 running webOS 6.5; Samsung Q6FN / Tizen 4.0 installation and startup are also confirmed. Android-based Fire TV devices use Media3 1.11.1 with device-derived Direct Play profiles, native subtitle support and compatibility fallback. Direct Play has been validated on Fire TV hardware, including HDR10 on a supported display. Other models and media combinations remain under testing. This is not affiliated with or an official release of Wholphin, Jellyfin, LG, Samsung, or Amazon, and does not have feature parity with Android Wholphin.
 
 The app was previously named Wholphin for webOS. Existing installations update in place and keep their sign-in and settings.
 
@@ -19,6 +19,14 @@ The app was previously named Wholphin for webOS. Existing installations update i
 - Live TV now/next guide, channel favorites, later listings, continuous channel browsing and playback without EPG.
 - Automatic supported-format playback on LG C1 with decoder-error Compatibility fallback; device-derived native Fire TV playback and playback diagnostics.
 - Remote navigation, standard media controls with a seek bar and Options menu, Magic Remote pointer controls and lazy-loaded posters.
+
+### Playback and browsing in 0.2.119
+
+- Home prepares details for a focused movie, reuses recently viewed artwork and refreshes Continue Watching while preserving focus.
+- Compatible LG and Samsung models can play selected HEVC MKVs directly or copy video while converting unsupported audio. See [native playback notes](webos/NATIVE-PLAYBACK.md) for format restrictions.
+- Movie audio choices distinguish mixes in the same language. If a seek stalls, Ember keeps the last confirmed bookmark while it retries.
+- During credits, Ember prepares next-episode details and Jellyfin skip markers. The player can start the next episode while the previous session finishes reporting. Skip prompts leave scenes between credit ranges playable.
+- Fire TV builds require the verified Wholphin mpv AAR. Follow the [Fire TV build instructions](platforms/firetv/README.md).
 
 ## Development
 

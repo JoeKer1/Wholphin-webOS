@@ -313,8 +313,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     await page
       .getByRole("button", { name: "More options", exact: true })
       .click();
-    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#detail-more-button").getAttribute("aria-expanded"), "false");
+    await page.keyboard.press("Escape");
     await page.getByRole("heading", { name: "Movies", exact: true }).waitFor();
+    await page.locator('.card[aria-label="Test movie"]:focus').first().waitFor();
     assert.equal(
       await page.locator(":focus").getAttribute("aria-label"),
       "Test movie",
@@ -435,7 +438,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     await page.keyboard.press("ArrowLeft");
     assert.equal(
       await page.locator(":focus").getAttribute("aria-label"),
-      "Search",
+      "Home",
     );
     await cast.evaluate((row) => {
       row.scrollLeft = 0;

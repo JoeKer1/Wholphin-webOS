@@ -18,3 +18,4 @@ device-profile.xml
 /platforms/firetv/local.properties
 *.keystore
 *.jks
+/platforms/firetv/app/libs/wholphin-mpv-release.aar

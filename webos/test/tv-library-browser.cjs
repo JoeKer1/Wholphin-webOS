@@ -54,6 +54,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     let failCollections = true,
       activeChecks = 0,
       maxChecks = 0;
+    const shuffledMovie = { ...movie, Id: "random-film", Name: "Shuffled film" };
     await page.route("https://jellyfin.test/**", async (route) => {
       const u = new URL(route.request().url()),
         q = Object.fromEntries(u.searchParams);
@@ -84,7 +85,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
           Items: [{ Id: "studio", Name: "Test Studio", Type: "Studio" }],
           TotalRecordCount: 1,
         };
-      else if (u.pathname === "/Users/user/Items") {
+      else if (u.pathname === "/Items/random-film/PlaybackInfo") {
+        data = {
+          PlaySessionId: "shuffle-session",
+          MediaSources: [{ ...movie.MediaSources[0], SupportsDirectPlay: true }],
+        };
+      } else if (u.pathname === "/Users/user/Items") {
         if (q.IncludeItemTypes === "BoxSet") {
           if (failCollections) return route.fulfill({ status: 503, json: {} });
           data = {
@@ -95,6 +101,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
             ],
             TotalRecordCount: 3,
           };
+        } else if (q.ParentId === "mixed" && q.SortBy === "Random") {
+          data = { Items: q.IsPlayed === "false" ? [shuffledMovie] : [] };
         } else if (["moviecol", "tvcol", "mixed"].includes(q.ParentId)) {
           if (q.Limit === "1") {
             activeChecks++;
@@ -279,6 +287,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     await page.screenshot({ path: "/tmp/wholphin-tv-collections.png" });
     await page.locator(".tv-category-grid [data-item=mixed]").click();
     await page.locator(".library-grid [data-item=show]").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Shuffle movie", exact: true }).count(), 0);
     assert.ok(
       requests.some(
         (r) =>
@@ -341,6 +350,40 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
           r.q.Limit !== "1",
       ),
     );
+    const shuffle = page.getByRole("button", { name: "Shuffle movie", exact: true });
+    await shuffle.click();
+    await page.getByText("No movies match this collection view.", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Show: All", exact: true }).click();
+    await page.getByRole("button", { name: "Unwatched", exact: true }).click();
+    await page.locator("#video").evaluate((video) => {
+      Object.defineProperty(video, "src", { writable: true, value: "" });
+      video.load = () => video.dispatchEvent(new Event("loadedmetadata"));
+      video.play = () => {
+        video.dispatchEvent(new Event("playing"));
+        return Promise.resolve();
+      };
+      video.pause = () => {};
+    });
+    const playback = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/Items/random-film/PlaybackInfo" && request.method() === "POST",
+    );
+    const started = page.waitForRequest((request) => new URL(request.url()).pathname === "/Sessions/Playing");
+    await shuffle.focus();
+    await page.keyboard.press("Enter");
+    assert.equal((await playback).postDataJSON().StartTimeTicks, 0);
+    assert.equal((await started).postDataJSON().ItemId, shuffledMovie.Id);
+    assert.ok(requests.some(({ q }) => q.ParentId === "mixed" && q.SortBy === "Random" &&
+      q.IncludeItemTypes === "Movie" && q.Recursive === "true" && q.Limit === "1" && q.IsPlayed === "false"));
+    const stopped = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/Sessions/Playing/Stopped",
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.getElementById("controls").style.opacity === "0");
+    await page.keyboard.press("Escape");
+    await stopped;
+    await page.locator("#player").waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: "Mixed Collection", exact: true }).waitFor();
+    assert.equal(await shuffle.evaluate((button) => document.activeElement === button), true);
     await page.locator("[data-tv-tab=genres]").click();
     await page.locator(".tv-category-grid [data-item=genre]").click();
     await page.locator(".library-grid [data-item=film]").waitFor();
@@ -367,6 +410,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     await watched.focus();
     await page.waitForTimeout(280);
     const expanded = await watched.boundingBox();
+    assert.ok(
+      await watched.locator(".action-label").evaluate(n => n.clientWidth >= n.scrollWidth && n.clientWidth > 50),
+      "Focused action shows its full label",
+    );
     await page
       .getByRole("button", { name: "Play from beginning", exact: true })
       .focus();
@@ -375,14 +422,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     assert.ok(
       expanded.width > collapsed.width + 50,
       "Focused action expands into its label",
-    );
-    assert.ok(
-      Number.parseFloat(
-        await watched
-          .locator(".action-label")
-          .evaluate((n) => n.style.getPropertyValue("--action-label-width")),
-      ) > 50,
-      "Animation target matches measured label width",
     );
     assert.equal(
       await watched.locator("img").getAttribute("src"),

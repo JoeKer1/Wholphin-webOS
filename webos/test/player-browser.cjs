@@ -360,7 +360,18 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     );
     await page.keyboard.press("Enter");
     assert.equal(await page.locator(":focus").getAttribute("id"), "toggle");
-    await page.locator("#player-options").click();
+    await page.keyboard.press("ArrowDown");
+    const playbackQueue = page.getByRole("dialog", { name: "Playback queue", exact: true });
+    await playbackQueue.getByRole("button", { name: "Play: Movie one", exact: true }).waitFor();
+    assert.equal(await playbackQueue.getByRole("button", { name: "Play: Movie two", exact: true }).isVisible(), true);
+    await page.keyboard.press("Escape");
+    await playbackQueue.waitFor({ state: "hidden" });
+    assert.equal(await page.locator(":focus").getAttribute("id"), "toggle");
+    assert.equal(await page.locator("#player").isVisible(), true);
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await page.locator(":focus").getAttribute("id"), "player-options");
+    await page.keyboard.press("Enter");
     await page.keyboard.press("ArrowDown");
     assert.equal(await page.locator(":focus").getAttribute("id"), "subtitle-timing");
     await page.keyboard.press("ArrowRight");
@@ -607,9 +618,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       .getByRole("heading", { name: "Episode 3", exact: true })
       .waitFor();
     assert.equal(await page.locator("#player").evaluate((p) => p.hidden), true);
-    const prefKey = "wholphin-track-preferences:https://jellyfin.test:user";
+    const prefKey = "wholphin-series-track-preferences:https://jellyfin.test:user";
     const saved = async () =>
-      page.evaluate((key) => JSON.parse(localStorage.getItem(key)), prefKey);
+      page.evaluate((key) => {
+        const series = JSON.parse(localStorage.getItem(key))?.entries?.["series:series"];
+        return series ? { Audio: series.Audio?.value, Subtitle: series.Subtitle?.value } : null;
+      }, prefKey);
     assert.equal(
       (await saved()).Audio.language,
       "es",
@@ -743,6 +757,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       "Reset returns to normal default playback negotiation",
     );
     // Up Next uses playback time, supports cancellation, and gates unattended playback.
+    const preparedEpisodes = () => requests.filter(r => r.path.endsWith("/Items/e3") &&
+      r.query.Fields === "MediaSources,MediaStreams,Chapters,Trickplay").length;
+    const beforePreparation = preparedEpisodes();
     await page.evaluate(() =>
       localStorage.setItem(
         "wholphin-playback-options:https://jellyfin.test:user",
@@ -752,6 +769,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     await atTime(1780);
     await page.waitForSelector("#up-next:not([hidden])");
     assert.match(await page.locator("#up-next").textContent(), /Episode 3/);
+    await page.waitForTimeout(100);
+    assert.equal(preparedEpisodes(), beforePreparation + 1, "Prepare only the next episode during credits");
     assert.match(
       await page.locator(".up-next-countdown").textContent(),
       /20 seconds/,

@@ -80,7 +80,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       }
       if (platform === 'tizen') {
         await page.getByRole('button',{name:'Device',exact:true}).click();
-        assert.equal(await page.locator(':focus').getAttribute('aria-label'), 'Screensaver');
+        assert.equal(await page.locator(':focus').getAttribute('aria-label'), 'Playback mode: Samsung AVPlay (Automatic)');
       }
       await page.getByRole('button',{name:'Customize Home',exact:true}).click();
       await page.locator('.home-options input[type=checkbox]').first().focus();

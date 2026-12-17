@@ -6,6 +6,9 @@
         android:layout_width="match_parent" android:layout_height="match_parent"
         android:visibility="gone" android:focusable="false"
         app:surface_type="surface_view" app:use_controller="false" />
+    <SurfaceView android:id="@+id/mpv_surface"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:visibility="gone" android:focusable="false" />
     <WebView android:id="@+id/webview" android:layout_width="match_parent"
         android:layout_height="match_parent" />
 </FrameLayout>

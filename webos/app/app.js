@@ -257,6 +257,7 @@
     if (node) node.focus();
   }
   function reset(title) {
+    clearSubtitlePreview();
     closeSubtitleSearch(false);
     main.removeAttribute("data-profile-theme");
     document.body.classList.remove("choosing-profile");
@@ -284,11 +285,13 @@
     }
     if (cancelQuickConnect) cancelQuickConnect();
     if (homeController) homeController.abort();
-    clearTimeout(previewTimer);
+    cancelMoviePreview();
+    clearInterval(playbackRowsTimer);
     clearTimeout(logoTimer);
     logoRequest++;
     if (homeRowObserver) homeRowObserver.disconnect();
     if (posterObserver) posterObserver.disconnect();
+    contentFocus = null;
     main.refreshPlaybackUserData = null;
     main.refreshPlaybackRows = null;
     main.textContent = "";
@@ -309,6 +312,9 @@
           active.closest(".detail-media-row"),
         frame = stack[stack.length - 1];
       frame.focus = active && active.dataset.item;
+      var row = active && active.closest(".home-row");
+      frame.row = row && row.dataset.row;
+      frame.scroll = row && { top: row.parentNode.scrollTop, left: active.closest(".rail") && active.closest(".rail").scrollLeft };
       frame.related = rail
         ? {
             key: rail.dataset.rowKey,
@@ -319,6 +325,9 @@
           }
         : null;
     }
+    // Keep the root page and the most recent navigation history. Older
+    // closures can retain entire search results and detached detail screens.
+    if (stack.length >= 24) stack.splice(1, stack.length - 23);
     stack.push({ action: action });
     return action();
   }
@@ -353,7 +362,8 @@
       livePreviewActions(main.querySelector(".guide-toolbar"));
     if (activeGuide) activeGuide.focusChannel(playing.item.Id);
   }
-  async function back() {
+  async function back(remoteBack) {
+    if (remoteBack && playController && !playing) return stop();
     if (playing && !livePreview && !document.getElementById("seek-feedback").hidden) {
       var timelinePreview = document.getElementById("seek-feedback").classList.contains("is-timeline");
       hideSeekFeedback();
@@ -378,6 +388,11 @@
       var picker = document.getElementById("detail-subtitles");
       picker.setAttribute("aria-expanded", "false");
       picker.focus();
+      return;
+    }
+    if (playing && !skipSegment.hidden && document.getElementById("controls").style.opacity === "0") {
+      playing.dismissedSegment = skipSegment.segment;
+      hideSegment();
       return;
     }
     if (!upNext.hidden) {
@@ -409,7 +424,9 @@
       else await showLivePreview();
       return;
     }
-    if (playing && document.getElementById("controls").style.opacity !== "0") {
+    // The Magic Remote can reveal controls again as the pointer moves.
+    // Its Back key exits VOD even when the transport bar is visible.
+    if (playing && !remoteBack && document.getElementById("controls").style.opacity !== "0") {
       hideControls();
       return;
     }
@@ -429,10 +446,21 @@
       stack.pop();
       var page = stack[stack.length - 1];
       await page.action();
-      if (page.focus) {
-        var nodes = main.querySelectorAll("[data-item]");
-        for (var i = 0; i < nodes.length; i++)
-          if (nodes[i].dataset.item === page.focus) nodes[i].focus();
+      if (page.focus && page === stack[stack.length - 1]) {
+        var row = page.row && Array.prototype.find.call(main.querySelectorAll(".home-row"), function (node) {
+          return node.dataset.row === page.row;
+        });
+        var target = Array.prototype.find.call((row || main).querySelectorAll("[data-item]"), function (node) {
+          return node.dataset.item === page.focus;
+        });
+        if (target) {
+          if (row && page.scroll) {
+            row.parentNode.scrollTop = page.scroll.top;
+            var rail = target.closest(".rail");
+            if (rail) rail.scrollLeft = page.scroll.left || 0;
+          }
+          target.focus();
+        }
       }
     } else if (P.exit) {
       if (window.confirm("Exit Ember?")) P.exit();
@@ -699,7 +727,7 @@
     libraryItems = [];
     libraryUpdated = 0;
     libraryRequest = null;
-    homeCache.clear(); previewCache.clear(); queueItems = []; listingStates.clear();
+    homeCache.clear(); previewCache.clear(); cancelMoviePreview(); queueItems = []; listingStates.clear();
     navigation(); login();
   }
   async function settings() {
@@ -806,7 +834,7 @@
       autoplayLabel,
     );
     ["intro", "outro"].forEach(function (kind) {
-      var title = kind === "intro" ? "Skip intro" : "Skip outro",
+      var title = kind === "intro" ? "Skip intro" : "Skip credits",
         choices = [["ask", "Show skip button"], ["auto", "Automatically"], ["off", "Off"]];
       row(playback, title, function () {
         return (choices.find(function (c) { return c[0] === playbackOptions()[kind]; }) || choices[0])[1];
@@ -918,6 +946,8 @@
       function () {
         saveLanguagePreference("series-track-preferences", {reset: Date.now(), entries: {}});
         localStorage.removeItem(accountKey("track-preferences"));
+        localStorage.removeItem(accountKey("movie-audio"));
+        localStorage.removeItem(accountKey("decoder-retries"));
         localStorage.removeItem(accountKey("subtitle-choices"));
         localStorage.removeItem(accountKey("subtitle-timing"));
         message(
@@ -930,37 +960,45 @@
         "Choose the playback format for this television.",
       ),
       decoder = decoderOptions();
-    function modeValue() {
-      if (P.playbackPolicy) return P.playbackName + (decoder.native ? " (Automatic)" : " (Compatibility)");
+    function modeValue(value) {
+      if (value === "mpv") return "mpv (experimental)";
+      if (P.playbackPolicy) return P.playbackName + (value ? " (Automatic)" : " (Compatibility)");
       return P.nativePlayback === false
         ? (P.playbackName || "Samsung AVPlay") + " (Compatibility)"
-        : decoder.native
+        : value
           ? "Automatic (LG C1)"
           : "Compatibility";
+    }
+    function selectedMode() {
+      return P.supportsMpv && decoder.native && decoder.engine === "mpv" ? "mpv" : decoder.native;
     }
     var modeControl = row(
       device,
       "Playback mode",
-      modeValue,
-      P.playbackPolicy
+      function () { return modeValue(selectedMode()); },
+      P.supportsMpv
+        ? "mpv renders styled subtitles in supported SDR files. Media3 handles HDR and Live TV."
+        : P.id === "tizen" && P.playbackPolicy
+        ? "Play supported HD HEVC MKVs directly with Samsung AVPlay. Retry in Compatibility mode if playback fails."
+        : P.playbackPolicy
         ? "Detect device decoders and audio output for direct play; fall back to Compatibility on errors."
         : P.nativePlayback === false
         ? (P.playbackName || "Samsung AVPlay") + " with Jellyfin compatibility transcoding."
         : "Try supported LG formats without video conversion. Fall back to Compatibility if playback fails.",
       function (control) {
-        var before = decoder.native;
-        decoder.native = false; var compatible = modeValue();
-        decoder.native = true; var nativeName = modeValue();
-        decoder.native = before;
-        settingChoices("Playback mode", [[false, compatible], [true, nativeName]], before, function (native) {
-          decoder.native = native;
+        var choices = [[false, modeValue(false)], [true, modeValue(true)]];
+        if (P.supportsMpv) choices.push(["mpv", modeValue("mpv")]);
+        settingChoices("Playback mode", choices, selectedMode(), function (mode) {
+          decoder.native = !!mode;
+          decoder.engine = mode === "mpv" ? "mpv" : "media3";
           localStorage.setItem(accountKey("decoder-options"), JSON.stringify(decoder));
+          localStorage.removeItem(accountKey("decoder-retries"));
           control.refreshSetting();
           vision.disabled = !decoder.native;
         }, control);
       },
       function () {
-        return "Playback mode: " + modeValue();
+        return "Playback mode: " + modeValue(selectedMode());
       },
     );
     var vision = row(
@@ -2517,7 +2555,7 @@
     };
 
     homeCache.clear();
-    previewCache.clear();
+    previewCache.clear(); cancelMoviePreview();
     queueItems = [];
     listingStates.clear();
     libraryItems = [];
@@ -2743,7 +2781,13 @@
           "/Images/Backdrop?maxWidth=1280&quality=80" + C.imageTagQuery(item, "Backdrop", id)
       : null;
   }
+  // Keep only three versioned, decoded images on memory-constrained TVs.
+  var backdropCache = new Map(), backdropAccount = null;
   function setBackdrop(item) {
+    if (backdropAccount !== session) {
+      backdropCache.clear();
+      backdropAccount = session;
+    }
     var url = backdropUrl(item),
       backdrop = document.getElementById("backdrop"),
       request = ++backdropRequest;
@@ -2755,12 +2799,29 @@
       backdropLoading = null;
     }
     if (!url) {
-      backdrop.removeAttribute("src");
       backdrop.hidden = true;
+      if (!backdropCache.has(backdrop.dataset.url)) {
+        backdrop.removeAttribute("src");
+        delete backdrop.dataset.url;
+      }
       return;
     }
-    if (backdrop.getAttribute("src") === url) {
-      backdrop.hidden = false;
+    function show(image) {
+      image.onload = image.onerror = null;
+      image.alt = "";
+      image.id = "backdrop";
+      image.dataset.url = url;
+      if (url.indexOf("&tag=") >= 0) {
+        backdropCache.delete(url);
+        backdropCache.set(url, image);
+        if (backdropCache.size > 3)
+          backdropCache.delete(backdropCache.keys().next().value);
+      }
+      if (image !== backdrop) backdrop.parentNode.replaceChild(image, backdrop);
+      image.hidden = false;
+    }
+    if (backdropCache.has(url) || backdrop.dataset.url === url) {
+      show(backdropCache.get(url) || backdrop);
       return;
     }
     backdrop.hidden = true;
@@ -2769,8 +2830,7 @@
       backdropLoading = loading;
       loading.onload = function () {
         if (request === backdropRequest) {
-          setImageSource(backdrop, url);
-          backdrop.hidden = false;
+          show(loading);
           backdropLoading = null;
         }
       };
@@ -2867,7 +2927,7 @@
       setImageSource(image, session.server +
         "/Items/" +
         encodeURIComponent(id) +
-        "/Images/Logo?maxWidth=600&quality=90" + C.imageTagQuery(item, "Logo", id));
+        "/Images/Logo?maxWidth=720&quality=90" + C.imageTagQuery(item, "Logo", id));
     }, 150);
   }
   function updatePreview(item) {
@@ -2888,10 +2948,37 @@
     episode.textContent = item.SeriesName ? item.Name : "";
     setBackdrop(item);
   }
-  function previewItem(item) {
+  var moviePreview = null, horizontalStep = false, previewFrame = null;
+  function cancelMoviePreview() {
+    if (previewFrame !== null) cancelAnimationFrame(previewFrame);
+    previewFrame = null;
     clearTimeout(previewTimer);
+    if (moviePreview) moviePreview.controller.abort();
+    moviePreview = null;
+  }
+  function previewItem(item, card) {
+    cancelMoviePreview();
     var full = previewCache.get(item.Id);
     updatePreview(full || item);
+    if (item.Type === "Movie" && !item.IsLiveProgram) {
+      // Only fetch the settled selection. Detail can claim this request mid-flight.
+      previewTimer = setTimeout(function () {
+        if (document.activeElement !== card || document.hidden || playing) return;
+        var job = moviePreview = {
+          id: item.Id, account: session, started: Date.now(), controller: new AbortController(),
+        };
+        job.promise = api("/Users/" + session.user + "/Items/" + encodeURIComponent(item.Id),
+          null, null, "GET", { signal: job.controller.signal, timeoutMs: 4000 })
+          .then(function (data) {
+            if (!data || data.Id !== job.id || data.Type !== "Movie") return;
+            job.item = data;
+            if (moviePreview === job && !item.Overview && document.activeElement === card)
+              updatePreview(data);
+            return data;
+          }).catch(function () {});
+      }, item.Overview ? 350 : 150);
+      return;
+    }
     if (full || item.Overview) return;
     var r = revision,
       current = session;
@@ -2962,9 +3049,14 @@
         { root: null, rootMargin: "160px 240px" },
       );
     if (posterObserver) posterObserver.observe(img);
-    else requestAnimationFrame(loadVisiblePosters);
+    else scheduleVisiblePosters();
+  }
+  var posterFrame = null;
+  function scheduleVisiblePosters() {
+    if (posterFrame === null) posterFrame = requestAnimationFrame(loadVisiblePosters);
   }
   function loadVisiblePosters() {
+    posterFrame = null;
     var root = document.getElementById("home-rows") || main,
       bounds = root.getBoundingClientRect();
     Array.prototype.forEach.call(
@@ -2987,7 +3079,7 @@
     "scroll",
     function () {
       if (!window.IntersectionObserver)
-        requestAnimationFrame(loadVisiblePosters);
+        scheduleVisiblePosters();
     },
     true,
   );
@@ -3031,7 +3123,9 @@
   function refreshUserData(item, data, account) {
     item.UserData = Object.assign({}, item.UserData, data);
     if (session !== account) return;
-    homeCache.clear(); listingStates.clear(); previewCache.clear();
+    homeCache.forEach(function (entry) { entry.time = 0; });
+    listingStates.clear(); previewCache.clear(); cancelMoviePreview();
+    stack.forEach(function (frame) { if (frame.search) frame.search.time = 0; });
     Array.prototype.forEach.call(main.querySelectorAll(".card[data-item]"), function (card) {
       if (card.dataset.item !== item.Id) return;
       if (card.item) card.item.UserData = Object.assign({}, card.item.UserData, data);
@@ -3079,8 +3173,17 @@
             description.textContent =
               item.Overview || "No description available.";
         }
-        prefetchFocusedPosters(b);
-        if (document.getElementById("home-preview")) previewItem(item);
+        function showCard() {
+          prefetchFocusedPosters(b);
+          if (document.getElementById("home-preview")) previewItem(item, b);
+        }
+        if (!horizontalStep) return showCard();
+        // Keep artwork and preview layout out of the remote key handler.
+        cancelMoviePreview();
+        previewFrame = requestAnimationFrame(function () {
+          previewFrame = null;
+          if (document.activeElement === b) showCard();
+        });
       });
       var art = el("div", null, b);
       art.className = "art";
@@ -3361,6 +3464,7 @@
     }, watched ? {} : { PlayCount: 0, LastPlayedDate: null }, data || {});
     refreshUserData(item, item.UserData, context);
   }
+  var playbackRowsTimer, playbackRowAge = 15000;
   async function home(tvLibraryItem) {
     var r = reset(tvLibraryItem ? tvLibraryItem.Name : "Home"),
       options = homeOptions();
@@ -3376,6 +3480,8 @@
     if (!libraryItems.length)
       C.homeRows([], options).forEach(function (row) {
         if (["combined", "resume", "next"].indexOf(row.kind) === -1) return;
+        var cached = homeCache.get(accountKey("row:") + row.key);
+        if (cached && Date.now() - cached.time < playbackRowAge) return;
         earlyRows.set(
           row.key,
           fetchHomeRow(row, homeSignal).then(
@@ -3533,6 +3639,7 @@
         }
         return;
       }
+      section.hidden = false;
       cards(items, section, row.layout || "poster");
       stabilize();
       if (
@@ -3560,6 +3667,7 @@
       el("h2", row.title, section);
       var key = accountKey("row:") + row.key,
         cached = homeCache.get(key),
+        playbackRow = ["combined", "resume", "next"].indexOf(row.kind) >= 0,
         queued = false,
         refreshAfterRequest = false;
       function schedule(force) {
@@ -3568,7 +3676,7 @@
           if (force) refreshAfterRequest = true;
           return;
         }
-        if (!force && cached && Date.now() - cached.time < 60000) return;
+        if (!force && cached && Date.now() - cached.time < (playbackRow ? playbackRowAge : 60000)) return;
         queued = true;
         if (homeRowObserver) homeRowObserver.unobserve(section);
         queue.push(async function () {
@@ -3582,11 +3690,13 @@
               ? result.items
               : await fetchHomeRow(row, homeSignal);
             if (!valid()) return;
+            var unchanged = playbackRow && cached &&
+              JSON.stringify(cached.items) === JSON.stringify(items);
             cached = { items: items, time: Date.now() };
             if (homeCache.size >= 60 && !homeCache.has(key))
               homeCache.delete(homeCache.keys().next().value);
             homeCache.set(key, cached);
-            render(section, row, items);
+            if (!unchanged) render(section, row, items);
           } catch (error) {
             if (!valid()) return;
             if (!cached) {
@@ -3637,14 +3747,20 @@
         for (var i = 0; i < 5; i++)
           el("div", null, rail).className = "poster-placeholder";
       }
-      if (index < 2 || (cached && !cached.items.length)) schedule();
+      if (playbackRow || index < 2 || (cached && !cached.items.length)) schedule();
     });
-    main.refreshPlaybackRows = function () {
+    playbackRowsTimer = setInterval(function () {
+      if (valid() && !document.hidden && !playing && !saver && !busy)
+        refreshPlaybackRows(false);
+    }, 30000);
+    main.refreshPlaybackRows = function () { refreshPlaybackRows(true); };
+    function refreshPlaybackRows(force) {
+      if (!valid()) return;
       plan.forEach(function (row, index) {
         if (["combined", "resume", "next"].indexOf(row.kind) >= 0)
-          rows.children[index].loadHomeRow(true);
+          rows.children[index].loadHomeRow(force);
       });
-    };
+    }
     if (window.IntersectionObserver) {
       homeRowObserver = new IntersectionObserver(
         function (entries) {
@@ -3816,6 +3932,8 @@
               false,
               null,
               { library: library, tab: tab, filter: filter },
+              null,
+              tab === "collections",
             );
           });
         });
@@ -4285,7 +4403,40 @@
       if (offset === before) break;
     }
   }
-  async function listing(id, title, focusControl, seasonContext, tvContext, inheritedOptions) {
+  function collectionShuffle(parent, id, options, signal) {
+    var account = session, pageRevision = revision, searching = false;
+    function current() {
+      return session === account && revision === pageRevision && control.isConnected;
+    }
+    var control = button("Shuffle movie", async function () {
+      if (searching || busy) return;
+      searching = true;
+      control.setAttribute("aria-busy", "true");
+      message("Finding a movie…");
+      try {
+        var data = await api(
+          "/Users/" + encodeURIComponent(account.user) + "/Items",
+          Object.assign(C.libraryQuery(id, options || {}, 0, "Movie"), {
+            SortBy: "Random", Limit: 1, EnableTotalRecordCount: false,
+          }),
+          null, "GET", { session: account, signal: signal },
+        );
+        if (!current()) return;
+        var movie = (data.Items || []).find(function (item) {
+          return item.Id && item.Type === "Movie";
+        });
+        if (!movie) return message("No movies match this collection view.");
+        return await play(movie, 0, false, false, { keepBrowsePage: true });
+      } catch (error) {
+        if (current()) message("Could not shuffle this collection. " + error.message);
+      } finally {
+        searching = false;
+        control.removeAttribute("aria-busy");
+      }
+    });
+    parent.appendChild(control);
+  }
+  async function listing(id, title, focusControl, seasonContext, tvContext, inheritedOptions, collection) {
     if (seasonContext) return seasonBrowser(id, title, seasonContext);
     var r = reset(title),
       controller = new AbortController(),
@@ -4359,6 +4510,8 @@
     }
     var toolbar = el("div", null, main);
     toolbar.className = "library-toolbar";
+    if (collection && type !== "Series")
+      collectionShuffle(toolbar, id, state.options, controller.signal);
     var alphabet = el("aside", null, main);
     alphabet.className = "library-alphabet";
     alphabet.setAttribute("aria-label", "Jump to title letter");
@@ -4373,7 +4526,7 @@
           replacement.facets = state.facets;
           replacement.jumpLetter = letter === "#" ? "" : letter;
           listingStates.set(key, replacement);
-          return listing(id, title, null, seasonContext, tvContext);
+          return listing(id, title, null, seasonContext, tvContext, null, collection);
         },
         alphabet,
       );
@@ -4656,7 +4809,7 @@
       var replacement = fresh(options);
       replacement.facets = state.facets;
       listingStates.set(key, replacement);
-      return listing(id, title, control, seasonContext, tvContext);
+      return listing(id, title, control, seasonContext, tvContext, null, collection);
     }
     function facets() {
       if (state.facets) return Promise.resolve(state.facets);
@@ -4926,6 +5079,7 @@
   function search(initialTitle) {
     reset("Search");
     selectNav("search");
+    var frame = stack[stack.length - 1], saved = frame && frame.search;
     var account = session;
     var form = el("form", null, main);
     var label = el("label", "Title", form);
@@ -4976,6 +5130,13 @@
         if (r !== revision || session !== account) return;
         results.textContent = "";
         var items = data.Items || [];
+        if (frame) {
+          // Older pages retain their query and can reload on Back.
+          stack.forEach(function (page) {
+            if (page.search) { page.search.items = null; page.search.time = 0; }
+          });
+          frame.search = { account: account, title: title, items: items, time: Date.now() };
+        }
         cards(items, results);
         message("");
         if (playExact && (data.TotalRecordCount == null ? items.length < 48 : data.TotalRecordCount <= items.length)) {
@@ -4996,7 +5157,11 @@
       run(searchTitle);
     };
     focusFirst();
-    if (typeof initialTitle === "string" && initialTitle.trim()) {
+    if (saved && saved.account === account) {
+      input.value = saved.title;
+      if (saved.items && Date.now() - saved.time < 60000) cards(saved.items, results);
+      else return searchTitle(false);
+    } else if (typeof initialTitle === "string" && initialTitle.trim()) {
       input.value = initialTitle.trim();
       run(searchTitle);
     }
@@ -6128,7 +6293,7 @@
       }
     }
   }
-  function subtitleControl(item, parent, onSource) {
+  function subtitleControl(item, parent, onSource, returningFromPlayback) {
     var subtitleSettings = el("div", null, parent);
     subtitleSettings.className = "detail-subtitle-settings";
     var compact = parent.classList.contains("movie-specs");
@@ -6221,6 +6386,7 @@
           !!(saved && saved.source === source.Id && saved.index === chosen),
         );
         function selectTrack(track, persist) {
+          if (item.Type === "Movie" && (persist || !returningFromPlayback)) prepareMovieSubtitles(item, source, track.index);
           subtitlePicker.value = String(track.index);
           subtitlePicker.textContent = compact
             ? (track.index < 0 ? "None" : track.label) + (tracks.length > 1 ? " (+" + (tracks.length - 1) + ")" : "")
@@ -6286,13 +6452,23 @@
     loadDetailSubtitles();
     return { picker: subtitlePicker, options: detailSubtitleOptions };
   }
-  async function detail(id, liveProgram) {
-    var r = reset("Loading…");
-    var item = await api(
-      liveProgram
-        ? "/LiveTv/Programs/" + id
-        : "/Users/" + session.user + "/Items/" + id,
-    );
+  async function detail(id, liveProgram, returningFromPlayback) {
+    var job = moviePreview, r = revision, item;
+    if (!liveProgram && !returningFromPlayback && job && job.id === id &&
+        job.account === session && Date.now() - job.started < 15000) {
+      moviePreview = null;
+      item = job.item;
+    } else job = null;
+    if (!item) {
+      r = reset("Loading…");
+      if (job) item = await job.promise;
+      if (r !== revision) return;
+      if (!item) item = await api(
+        liveProgram
+          ? "/LiveTv/Programs/" + id
+          : "/Users/" + session.user + "/Items/" + id,
+      );
+    }
     if (liveProgram) item.IsLiveProgram = true;
     if (r !== revision) return;
     if (item.Type === "Episode") {
@@ -6416,20 +6592,21 @@
         actions,
       );
       seriesPlay.disabled = true;
-    } else if (item.IsFolder) {
+    } else if (item.IsFolder || item.Type === "BoxSet") {
       button(
         "Browse " + item.Name,
         function () {
           return go(function () {
-            return listing(id, item.Name);
+            return listing(id, item.Name, false, null, null, null, item.Type === "BoxSet");
           });
         },
         actions,
       );
+      if (item.Type === "BoxSet") collectionShuffle(actions, id);
     } else if (item.MediaType === "Video") {
       var subtitles = subtitleControl(item, item.Type === "Movie" ? formatSection : main, function (full) {
         if (formatHost.isConnected) formatPills(full, formatHost);
-      });
+      }, returningFromPlayback);
       var subtitlePicker = subtitles.picker;
       var detailSubtitleOptions = subtitles.options;
       var ticks = (item.UserData && item.UserData.PlaybackPositionTicks) || 0;
@@ -6891,7 +7068,7 @@
           section.loadPage = function () {};
           cards(members, section, "portrait", null, function (collection) {
             return go(function () {
-              return listing(collection.Id, collection.Name);
+              return listing(collection.Id, collection.Name, false, null, null, null, true);
             });
           });
           var rail = section.querySelector(".rail");
@@ -6969,7 +7146,26 @@
     };
   }
   var animeAncestry = new Map();
+  // Language preferences alone cannot distinguish two mixes of the same movie.
+  function audioSignature(source, index) {
+    var track = (source.MediaStreams || []).find(function (stream) {
+      return stream.Type === "Audio" && stream.Index === index;
+    });
+    return track && JSON.stringify([source.Id, source.Size, index, track.Language,
+      track.Codec, track.Channels, track.Title, track.IsExternal]);
+  }
+  function saveAudioChoice(active, preference) {
+    rememberTrack("Audio", preference, active.item);
+    var signature = audioSignature(active.source, active.audioIndex);
+    if (active.item.Type === "Movie" && active.source.Id && signature)
+      saveItemChoice("movie-audio", active.item.Id, {signature: signature, index: active.audioIndex});
+  }
   async function defaultAudio(item, source, signal) {
+    if (item.Type === "Movie" && source.Id) {
+      var saved = readPreference("movie-audio", {})[item.Id];
+      if (saved && saved.signature && saved.signature === audioSignature(source, saved.index))
+        return saved.index;
+    }
     var scoped = C.seriesTrack(item, "Audio", readPreference("series-track-preferences", {})),
       chosen = C.preferredTrack(source || {}, "Audio", scoped);
     if (chosen != null) return chosen;
@@ -7060,6 +7256,80 @@
       }
     }
   }
+  var subtitlePreview = null;
+  function clearSubtitlePreview() {
+    if (!subtitlePreview) return;
+    clearTimeout(subtitlePreview.timer);
+    subtitlePreview.controller.abort();
+    subtitlePreview = null;
+  }
+  function prepareMovieSubtitles(item, source, index) {
+    clearSubtitlePreview();
+    if (!source.Id || !C.textSubtitle(source, index) || !subtitleOptions().enabled) return;
+    var entry = subtitlePreview = {
+      item: item.Id, source: source.Id, index: index, account: session, controller: new AbortController(),
+    };
+    // Skip transient detail screens. Keep at most one selected text track in memory.
+    entry.timer = setTimeout(function () {
+      if (entry !== subtitlePreview || playing || busy || document.hidden || entry.account !== session) return;
+      entry.result = loadSubtitleCues(item, source, index, entry.controller.signal)
+        .catch(function () { return null; });
+    }, 600);
+  }
+  function cancelSubtitleLoad(active) {
+    if (!active.subtitleLoad) return;
+    active.subtitleLoad.abort();
+    active.subtitleLoad = null;
+    if (status.textContent === "Loading subtitles…") message("");
+  }
+  async function loadInitialSubtitles(active, source, index) {
+    var entry = subtitlePreview;
+    if (entry && entry.result && entry.account === active.account && entry.item === active.item.Id &&
+        entry.source === source.Id && entry.index === index) subtitlePreview = null;
+    else {
+      clearSubtitlePreview();
+      entry = null;
+    }
+    var job = active.subtitleLoad = entry ? entry.controller : new AbortController();
+    function current() {
+      return playing === active && active.subtitleLoad === job &&
+        active.subtitleIndex === index && !job.signal.aborted;
+    }
+    try {
+      var cues = entry ? await entry.result : await loadSubtitleCues(active.item, source, index, job.signal);
+      if (!cues) throw new Error("Subtitle preparation failed.");
+      if (!current()) return;
+      active.subtitleCues = cues;
+      active.subtitleLoad = null;
+      if (status.textContent === "Loading subtitles…") message("");
+      syncSubtitleTimer();
+      renderSubtitleOverlay();
+    } catch (error) {
+      if (!current()) return;
+      active.subtitleLoad = null;
+      active.subtitleCues = null;
+      syncSubtitleTimer();
+      if (busy || document.hidden || active.completed || active.fallbackInProgress ||
+          active.advancing || video.seeking || watchActive(active.watchGroup)) {
+        message("Subtitles unavailable. Select the track again to retry.");
+        return;
+      }
+      // Preserve the current position when extraction fails after video starts.
+      var ticks = position(), paused = active.hasPlayed ? video.paused : active.pauseOnReady;
+      video.pause();
+      try {
+        await play(active.item, ticks, false, false, {
+          trackChange: true, serverSubtitles: true, paused: paused,
+          metrics: active.metrics, mediaSourceId: source.Id, audioIndex: active.audioIndex,
+          subtitleIndex: index, pendingPreference: active.pendingPreference,
+        });
+      } catch (failure) {
+        if (playing !== active) return;
+        message("Subtitles unavailable. Select the track again to retry.");
+        if (!paused && !document.hidden) await video.play();
+      }
+    }
+  }
   function subtitleOptions() {
     var style = C.subtitleStyle(readPreference("subtitle-appearance", { enabled: !P.nativeSubtitle }));
     // Legacy appearance delays are global and must never carry into another video.
@@ -7102,6 +7372,15 @@
           ? "22%"
           : "7%";
   }
+  function syncSubtitleTimer() {
+    var needed = playing && playing.subtitleCues && !video.paused && !document.hidden;
+    if (needed && subtitleTimer === null)
+      subtitleTimer = setInterval(renderSubtitleOverlay, 100);
+    else if (!needed && subtitleTimer !== null) {
+      clearInterval(subtitleTimer);
+      subtitleTimer = null;
+    }
+  }
   function renderSubtitleOverlay() {
     var active = playing;
     if (!active || !active.subtitleCues || document.hidden) {
@@ -7128,7 +7407,7 @@
     );
     if (subtitleTextNode.textContent !== text)
       subtitleTextNode.textContent = text;
-    subtitleOverlay.hidden = !text;
+    if (subtitleOverlay.hidden !== !text) subtitleOverlay.hidden = !text;
   }
   function renderSubtitleAppearance(container, inPlayer) {
     var draft = subtitleOptions();
@@ -7327,9 +7606,10 @@
     button("Reset HDR formats to Automatic", function () { P.saveHdrOptions({}); return hdrSettings(); }, list);
     focusContent(list.querySelector("button"));
   }
-  function saveSubtitleChoice(item, source, index) {
-    var choices = readPreference("subtitle-choices", {});
-    choices[item.Id] = { source: source.Id, index: index, updated: Date.now() };
+  function saveItemChoice(key, id, value) {
+    var choices = readPreference(key, {});
+    value.updated = Date.now();
+    choices[id] = value;
     Object.keys(choices)
       .sort(function (a, b) {
         return choices[b].updated - choices[a].updated;
@@ -7339,10 +7619,12 @@
         delete choices[key];
       });
     try {
-      localStorage.setItem(
-        accountKey("subtitle-choices"),
-        JSON.stringify(choices),
-      );
+      localStorage.setItem(accountKey(key), JSON.stringify(choices));
+    } catch (_) {}
+  }
+  function saveSubtitleChoice(item, source, index) {
+    saveItemChoice("subtitle-choices", item.Id, { source: source.Id, index: index });
+    try {
       rememberTrack("Subtitle", C.trackPreference(source, "Subtitle", index), item);
     } catch (_) {}
   }
@@ -7556,7 +7838,7 @@
   }
   var skipSegment = document.getElementById("skip-segment");
   function hideSegment() {
-    skipSegment.hidden = true;
+    if (!skipSegment.hidden) skipSegment.hidden = true;
     if (document.activeElement === skipSegment) {
       if (document.getElementById("controls").style.opacity !== "0") document.getElementById("toggle").focus();
       else skipSegment.blur();
@@ -7567,37 +7849,49 @@
     if (!active || watchActive(active.watchGroup) || active.live || !active.started || video.seeking || livePreview || active.awaitingWatching ||
         !document.getElementById("playback-panel").hidden ||
         !document.getElementById("player-tools").hidden) { hideSegment(); return; }
-    var time = position() / 10000000, segment = (active.segments || []).find(function (s) {
-      return time >= s.start && time < s.end && s.end - time > 0.25;
-    });
+    var time = position() / 10000000, segment = currentSegment(active, time);
+    if (segment !== active.dismissedSegment) active.dismissedSegment = null;
     if (!segment) { active.skippedSegments.clear(); hideSegment(); return; }
-    if (playbackOptions()[segment.type.toLowerCase()] === "off") { hideSegment(); return; }
+    var behavior = playbackOptions()[segment.type.toLowerCase()];
+    if (behavior === "off" || active.dismissedSegment === segment) { hideSegment(); return; }
     // Mark before seeking: native players report the old clock until seek completion.
-    if (playbackOptions()[segment.type.toLowerCase()] === "auto" && !video.paused && !active.skippedSegments.has(segment)) {
+    if (behavior === "auto" && !video.paused && !active.skippedSegments.has(segment)) {
       skipCurrentSegment(segment); return;
     }
     if (!upNext.hidden || active.skippedSegments.has(segment)) { hideSegment(); return; }
     skipSegment.segment = segment;
-    skipSegment.textContent = "Skip " + segment.type.toLowerCase() +
-      (document.getElementById("controls").style.opacity === "0" ? " · OK" : "");
-    skipSegment.style.bottom = (document.getElementById("controls").style.opacity === "0" ? 90 : document.getElementById("controls").offsetHeight + 24) + "px";
+    var controls = document.getElementById("controls"), compact = controls.style.opacity === "0";
+    var label = (segment.type === "Outro" ? "Skip credits" : "Skip intro") + (compact ? " · OK" : "");
+    if (skipSegment.textContent !== label) skipSegment.textContent = label;
+    skipSegment.style.bottom = (compact ? 90 : controls.offsetHeight + 24) + "px";
+    skipSegment.style.backgroundSize = Math.round(100 * (time - segment.start) / (segment.end - segment.start)) + "% 5px";
     skipSegment.hidden = false;
   }
   function skipCurrentSegment(segment) {
     var active = playing;
-    if (!active || !segment) return;
+    if (!active || !segment || video.seeking || active.completed || active.skippedSegments.has(segment) ||
+        currentSegment(active, position() / 10000000) !== segment) return;
     active.skippedSegments.add(segment);
     clearSeekState(); hideSegment();
-    seek(segment.end - position() / 10000000, true);
+    seek(segment.end, true, true);
   }
   skipSegment.onclick = function () { skipCurrentSegment(skipSegment.segment); };
+  function currentSegment(active, time) {
+    return (active.segments || []).find(function (s) {
+      return time >= s.start && s.end - time > 0.25;
+    });
+  }
+  function fetchSegments(active, id) {
+    return api("/MediaSegments/" + encodeURIComponent(id), {IncludeSegmentTypes: "Intro,Outro"}, null, "GET",
+      {session: active.account, signal: active.extrasController.signal, timeoutMs: 5000});
+  }
   function loadPlaybackExtras(active) {
     if (active.live) return;
-    active.skippedSegments = new Set();
-    api("/MediaSegments/" + encodeURIComponent(active.item.Id), {IncludeSegmentTypes: "Intro,Outro"}, null, "GET",
-      {session: active.account, signal: active.extrasController.signal, timeoutMs: 5000}).then(function (data) {
+    var markers = active.preparedMarkers ? Promise.resolve(active.preparedMarkers) : fetchSegments(active, active.item.Id);
+    markers.then(function (data) {
         if (playing !== active) return;
         active.segments = C.mediaSegments(data, Number(active.item.RunTimeTicks) / 10000000);
+        updateUpNext();
         updateSegment();
       }).catch(function () { /* Older servers and titles without segments play normally. */ });
     if (!Array.isArray(active.item.Chapters) || !active.source.MediaStreams || (active.item.Type === "Episode" && !active.item.SeriesId)) {
@@ -7672,6 +7966,11 @@
   function nativePlaybackRows() {
     var stats = video.nativeDiagnostics && video.nativeDiagnostics();
     if (!stats) return [];
+    if (stats.engine === "mpv") return [
+      ["Playback engine", "mpv"],
+      ["Buffer ahead", (Math.max(0, stats.bufferMs) / 1000).toFixed(1) + " seconds"],
+      ["Video frame rate", stats.frameRate > 0 ? stats.frameRate.toFixed(3) + " fps" : "Not reported"],
+    ];
     return [
       ["Buffer ahead", (Math.max(0, stats.bufferMs) / 1000).toFixed(1) + " seconds"],
       ["Native player state", ({1: "Idle", 2: "Buffering", 3: "Ready", 4: "Ended"})[stats.state] || "Unknown"],
@@ -7785,6 +8084,24 @@
         dropped: quality && quality.droppedVideoFrames,
         frames: quality && quality.totalVideoFrames,
       });
+      var metrics = active.metrics;
+      function elapsed(ms) { return (ms / 1000).toFixed(2) + " s"; }
+      if (active.subtitleLoad) rows.push(["Subtitle status", "Loading text track"]);
+      rows.push(["Time to first progress", metrics.startMs == null ? "Waiting" : elapsed(metrics.startMs)]);
+      rows.push(["Buffering (3 s or longer)", metrics.stalls + " · " + elapsed(metrics.bufferingMs +
+        (active.stallAt == null ? 0 : Date.now() - active.stallAt))]);
+      rows.push(["Automatic restarts", String(metrics.retries)]);
+      if (metrics.seekMs != null) rows.push(["Last seek", elapsed(metrics.seekMs) +
+        (metrics.seekError == null ? "" : " · landed " + Math.abs(metrics.seekError).toFixed(1) + " s " +
+          (metrics.seekError < 0 ? "early" : "late"))]);
+      if (video.buffered) {
+        for (var i = 0; i < video.buffered.length; i++) {
+          if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) {
+            rows.push(["Buffered ahead", elapsed((video.buffered.end(i) - video.currentTime) * 1000)]);
+            break;
+          }
+        }
+      }
       if (P.playbackDiagnostics) {
         var detected = P.playbackDiagnostics(), format = video.nativeFormat && video.nativeFormat();
         rows.push(["Display HDR support", (detected.displayHdrTypes || []).join(", ") || "Not reported"]);
@@ -7971,7 +8288,7 @@
     if ((subtitle ? active.subtitleIndex : active.audioIndex) === index &&
         !(subtitle && index >= 0 && !active.subtitleCues && subtitleOptions().enabled && C.textSubtitle(active.source, index))) {
       if (subtitle) saveSubtitleChoice(active.item, active.source, index);
-      else rememberTrack(type, preference, active.item);
+      else saveAudioChoice(active, preference);
       closePlaybackPanel();
       return;
     }
@@ -7993,8 +8310,10 @@
           await video.selectTracks(selection);
         }
         if (playing !== active) return;
+        cancelSubtitleLoad(active);
         active.subtitleIndex = index;
         active.subtitleCues = cues;
+        syncSubtitleTimer();
         active.subtitleStyle = style;
         saveSubtitleChoice(active.item, active.source, index);
         applySubtitleStyle(subtitleOverlay, style);
@@ -8057,6 +8376,7 @@
   upNext.setAttribute("aria-label", "Up Next");
   var upNextFocus = null;
   function hideUpNext() {
+    if (upNext.hidden && !upNext.firstChild) return;
     var focused = upNext.contains(document.activeElement);
     upNext.hidden = true;
     upNext.textContent = "";
@@ -8119,9 +8439,27 @@
       ? "Playback is paused until you choose."
       : "Starts in " + Math.max(0, Math.ceil(remaining)) + " seconds";
   }
+  function prepareEpisode(active, next) {
+    if (active.prepared && active.prepared.id === next.Id &&
+        Date.now() - active.prepared.time < 120000) return;
+    var prepared = active.prepared = { id: next.Id, time: Date.now() };
+    fetchSegments(active, next.Id).then(function (data) {
+      if (playing === active && active.prepared === prepared) prepared.markers = data;
+    }).catch(function () { /* Retry at playback on older or unavailable servers. */ });
+    // Metadata only. Do not open another play session, launch an encoder or
+    // report playback before the user actually advances.
+    api("/Users/" + encodeURIComponent(active.account.user) + "/Items/" + encodeURIComponent(next.Id),
+      { Fields: "MediaSources,MediaStreams,Chapters,Trickplay" }, null, "GET",
+      { session: active.account, signal: active.extrasController.signal, timeoutMs: 5000 })
+      .then(function (item) {
+        if (playing !== active || active.prepared !== prepared || item.Id !== next.Id ||
+            item.Type !== "Episode" || !Array.isArray(item.MediaSources)) return;
+        prepared.item = Object.assign({}, next, item);
+        prepared.time = Date.now();
+      }).catch(function () { /* Use the normal metadata request at handoff. */ });
+  }
   function updateUpNext() {
-    var active = playing,
-      options = playbackOptions();
+    var active = playing;
     if (
       !active ||
       watchActive(active.watchGroup) ||
@@ -8131,6 +8469,11 @@
       document.hidden
     )
       return;
+    if (!queueItems.length && !active.episodes.length) {
+      hideUpNext();
+      return;
+    }
+    var options = playbackOptions();
     var next = queueItems[0] || (options.autoplay && active.episodes[0]);
     if (active.awaitingWatching) {
       if (next) showUpNext(next, 0, true);
@@ -8141,6 +8484,19 @@
         ? video.duration
         : active.item.RunTimeTicks / 10000000;
     var remaining = duration - video.currentTime;
+    var segment = currentSegment(active, video.currentTime);
+    var credits = segment && segment.type === "Outro";
+    if (next && next.Type === "Episode" && remaining > 0 && (remaining <= 60 || credits) &&
+        !video.seeking && !video.paused && !active.advancing)
+      prepareEpisode(active, next);
+    // Never cover the skip button or a short scene between two credit ranges.
+    var afterCredits = (active.segments || []).some(function (s) {
+      return s.type === "Outro" && s.start <= video.currentTime && s.end < duration - 1;
+    });
+    if (afterCredits && !(credits && segment.end >= duration - 1)) {
+      hideUpNext();
+      return;
+    }
     if (
       next &&
       options.countdown > 0 &&
@@ -8192,7 +8548,14 @@
         showUpNext(next, 0, true);
         return;
       }
-      await play(next, 0, false, false, { episodeCount: active.episodeCount, preserveHistory: true });
+      var prepared = active.prepared;
+      if (!prepared || prepared.id !== next.Id || Date.now() - prepared.time >= 120000) prepared = null;
+      if (prepared && prepared.item) next = prepared.item;
+      await play(next, 0, false, false, {
+        episodeCount: active.episodeCount, preserveHistory: true,
+        preparedMarkers: prepared && prepared.markers,
+        episodeHandoff: next.Type === "Episode" && active.item.Type === "Episode" && next.Id !== active.item.Id,
+      });
       if (!playing || playing === active) return;
       playbackHistory.push(active.item);
       if (playbackHistory.length > 100) playbackHistory.shift();
@@ -8204,6 +8567,16 @@
       active.advancing = false;
       drainPendingAdvance();
     }
+  }
+  // Never generalize one decoder failure to every file with the same codec.
+  function decoderSignature(source, audioIndex, decoder) {
+    if (!source || !source.Id || !source.MediaStreams) return null;
+    var videoTrack = source.MediaStreams.find(function (s) { return s.Type === "Video"; });
+    var audio = audioSignature(source, audioIndex == null ? source.DefaultAudioStreamIndex : audioIndex);
+    if (!videoTrack || !audio) return null;
+    return JSON.stringify([P.id, source.Container, source.ETag, source.RunTimeTicks,
+      videoTrack.Codec, videoTrack.Profile, videoTrack.Level, videoTrack.Width, videoTrack.Height,
+      videoTrack.VideoRangeType, decoder.dolbyVision, audio]);
   }
   async function compatibilityPlayback(active, automatic) {
     if (playing !== active || busy || active.fallbackInProgress) return;
@@ -8222,8 +8595,10 @@
     try {
       await play(active.item, ticks, false, false, {
         compatibility: true,
+        metrics: automatic ? active.metrics : null,
+        learnDecoder: automatic && active.decoderRejected && active.decoderKey,
         trackChange: true,
-        paused: automatic && !P.playbackPolicy ? active.pauseOnReady : paused,
+        paused: automatic && !P.playbackTracks ? active.pauseOnReady : paused,
         mediaSourceId: active.source.Id,
         audioIndex: active.audioIndex,
         subtitleIndex: active.subtitleIndex,
@@ -8276,6 +8651,8 @@
     if (playing.failurePositionTicks != null)
       return playing.failurePositionTicks;
     if (!playing.started) return playing.resumeTicks;
+    // HTML media can expose the requested time before it has decoded anything.
+    if (video.seeking && playing.lastPositionTicks != null) return playing.lastPositionTicks;
     return Math.round(video.currentTime * 10000000);
   }
   function report(path, extra) {
@@ -8342,7 +8719,7 @@
     var active = playing;
     if (!active || active.started) return;
     var target = active.resume;
-    if (P.id === "webos" && !active.live && !document.hidden &&
+    if ((active.metrics.retries || P.id === "webos" || P.id === "tizen") && !active.live && !document.hidden &&
         Date.now() > active.resumeDeadline &&
         (!active.metadataReady || !active.hasPlayed || video.seeking || Math.abs(video.currentTime - target) > 2)) {
       playbackFailed(active, "Playback did not start in time",
@@ -8352,7 +8729,11 @@
       return;
     }
     if (!active.metadataReady) return;
-    if (target > 0 && Math.abs(video.currentTime - target) > 2) {
+    // A direct MKV on AVPlay can only resume at a nearby keyframe.
+    // Do not loop between the same two frames until the startup timeout.
+    var tolerance = P.id === "tizen" && active.method === "DirectPlay" &&
+      active.lastSeek && /^mkv$/i.test(active.source.Container) ? 6 : 2;
+    if (target > 0 && Math.abs(video.currentTime - target) > tolerance) {
       if (Date.now() > active.resumeDeadline) {
         message(
           "The TV could not seek to your saved position. Your saved position has been kept. Please try Resume again.",
@@ -8381,18 +8762,22 @@
     }
     if (!active.hasPlayed || video.seeking) return;
     active.started = true;
+    // A resume seek can emit several timeupdates at exactly the bookmark.
+    // Only actual movement counts towards the startup timing.
+    active.progressTime = video.currentTime;
+    if (active.deferExtras) {
+      active.deferExtras = false;
+      loadPlaybackExtras(active);
+    }
     active.lastPositionTicks = Math.round(video.currentTime * 10000000);
     if (active.pendingPreference) {
       if (active.pendingPreference.type === "Subtitle")
         saveSubtitleChoice(active.item, active.source, active.subtitleIndex);
-      else rememberTrack(
-        active.pendingPreference.type,
-        active.pendingPreference.value,
-        active.item,
-      );
+      else saveAudioChoice(active, active.pendingPreference.value);
       active.pendingPreference = null;
     }
     clearInterval(resumeTimer);
+    if (active.segments) updateSegment();
     run(function () {
       return report("");
     });
@@ -8629,6 +9014,7 @@
     if (busy) return;
     busy = true;
     if (!options.trackChange && !options.preserveHistory) playbackHistory = [];
+    var requestedAt = Date.now();
     var wasLivePreview = livePreview && live;
     var request = ++playRequest,
       previous = playing,
@@ -8732,20 +9118,27 @@
             : undefined;
       var subtitleStyle = subtitleOptions(),
         subtitleCues = null,
-        subtitleNotice = "";
+        backgroundSubtitles = false,
+        subtitleNotice = options.serverSubtitles ? "Using server-rendered subtitles. Select the track again to retry." : "";
       subtitleStyle.delay = subtitleDelay(item, sourceMetadata, subtitleIndex);
       var selectedSubtitle = C.textSubtitle(sourceMetadata, subtitleIndex);
-      if (!live && subtitleStyle.enabled && selectedSubtitle) {
+      if (!live && !options.serverSubtitles && subtitleStyle.enabled && selectedSubtitle) {
         try {
           if (
             previous &&
             previous.item.Id === item.Id &&
             previous.source.Id === sourceMetadata.Id &&
             previous.subtitleIndex === subtitleIndex &&
-            previous.subtitleCues
+            previous.subtitleCues && !previous.subtitleLoad
           )
             subtitleCues = previous.subtitleCues;
-          else {
+          else if (!options.trackChange && !options.watchGroup) {
+            // Reserve the local overlay so the server and native decoders do
+            // not render a second copy while the text stream is being fetched.
+            subtitleCues = [];
+            backgroundSubtitles = true;
+            subtitleNotice = "Loading subtitles…";
+          } else {
             subtitleCues = await loadSubtitleCues(item, sourceMetadata, subtitleIndex, controller.signal);
           }
         } catch (error) {
@@ -8756,45 +9149,79 @@
         }
       }
       var deliveredSubtitleIndex = subtitleCues ? -1 : subtitleIndex;
+      var decoderKey = (P.id === "webos" || P.id === "tizen") && !live &&
+        !options.watchGroup && decoder.native && !options.maxBitrate && !(deliveredSubtitleIndex >= 0)
+        ? decoderSignature(sourceMetadata, options.audioIndex, decoder) : null;
+      if (decoderKey && !options.trackChange && !options.compatibility) {
+        var learned = readPreference("decoder-retries", {})[item.Id];
+        var age = learned && Date.now() - learned.updated;
+        if (learned && learned.signature === decoderKey && age >= 0 && age < 6 * 3600000) {
+          options.compatibility = true;
+          options.policyReason = "Compatibility worked after this TV rejected this file and audio track";
+        }
+      }
       var policy = live
         ? { native: false, reason: "Live TV uses compatibility HLS" }
         : options.compatibility
           ? { native: false, reason: options.policyReason }
           : P.playbackPolicy
-            ? P.playbackPolicy(sourceMetadata, decoder, deliveredSubtitleIndex)
+            ? P.playbackPolicy(sourceMetadata, decoder, deliveredSubtitleIndex, options.audioIndex)
           : P.nativePlayback === false
             ? { native: false, reason: P.deviceName + " compatibility playback" }
             : C.nativePolicy(sourceMetadata, decoder, deliveredSubtitleIndex);
+      var audioOnly = (P.id === "webos" || P.id === "tizen") && decoder.native &&
+        !live && !options.compatibility && !(deliveredSubtitleIndex >= 0) &&
+        C.audioRemux(sourceMetadata, options.audioIndex);
+      if (audioOnly) policy = { native: true, maxAudioChannels: 2,
+        reason: "Copy HEVC video and convert unsupported audio to AAC" };
       var nativeMode = policy.native;
       var deviceProfile = C.profile({
         native: nativeMode,
         dolbyVision: decoder.dolbyVision,
+        hdr10BaseLayer: policy.hdr10BaseLayer,
       });
-      if (nativeMode && P.playbackProfile) deviceProfile = P.playbackProfile(C.profile(), sourceMetadata);
+      if (audioOnly) {
+        deviceProfile = C.profile();
+        deviceProfile.Name = "HD HEVC with AAC audio conversion";
+        deviceProfile.TranscodingProfiles[0].VideoCodec = "h264,hevc";
+      } else if (nativeMode && P.playbackProfile) deviceProfile = P.playbackProfile(policy.audioRemux ? deviceProfile : C.profile(), sourceMetadata, policy);
       var profileMaxBitrate = deviceProfile.MaxStreamingBitrate,
         maxBitrate = [2000000, 5000000, 10000000, 20000000, 40000000, 60000000].indexOf(options.maxBitrate) >= 0 ? options.maxBitrate : 0,
         qualityConversion = maxBitrate > 0 && (!sourceMetadata || !Number.isFinite(sourceMetadata.Bitrate) || sourceMetadata.Bitrate <= 0 || sourceMetadata.Bitrate > Math.min(maxBitrate, profileMaxBitrate));
       if (maxBitrate) deviceProfile.MaxStreamingBitrate = Math.min(maxBitrate, profileMaxBitrate);
       // Native engines with track control can select embedded audio directly.
-      // LG's HTML player needs a remux only for a non-default audio track;
-      // text rendered by Ember must not disable direct play of the video.
-      var nativeTrackControl = nativeMode && !!P.playbackPolicy;
+      var nativeTrackControl = nativeMode && !!P.playbackTracks;
       var audioNeedsRemux = !nativeTrackControl && options.audioIndex != null &&
         (!sourceMetadata || options.audioIndex !== sourceMetadata.DefaultAudioStreamIndex);
-      var forceTranscode = !!live || !!options.compatibility || qualityConversion || audioNeedsRemux ||
+      // Request a remux when the MKV would play a different audio track.
+      // Leave stream copy enabled so Jellyfin can reuse both tracks.
+      if (nativeMode && P.id === "webos" && C.mkvAudioMismatch(sourceMetadata, options.audioIndex)) {
+        audioNeedsRemux = true;
+        // The C1 buffers fragmented MP4 twice on resume for these remuxes.
+        if (!qualityConversion && C.preferTsRemux(sourceMetadata, options.audioIndex)) {
+          deviceProfile.TranscodingProfiles[0].Container = "ts";
+          if (ticks > 0) deviceProfile.TranscodingProfiles[0].BreakOnNonKeyFrames = false;
+        }
+      }
+      if (P.id === "webos" && nativeMode && !qualityConversion && !ticks &&
+          C.hdrAudioRemux(sourceMetadata, options.audioIndex)) {
+        deviceProfile.TranscodingProfiles[0].Container = "ts";
+        deviceProfile.TranscodingProfiles[0].AudioCodec = "aac";
+      }
+      var skipDirectPlay = !!policy.audioRemux || audioOnly || !!live || !!options.compatibility || qualityConversion || audioNeedsRemux ||
         (!nativeMode && (!!options.trackChange || !!subtitleCues || !!options.applyPreferences));
       var requestBody = {
         UserId: session.user,
         StartTimeTicks: ticks,
         IsPlayback: true,
         AutoOpenLiveStream: true,
-        EnableDirectPlay: !forceTranscode,
+        EnableDirectPlay: !skipDirectPlay,
         EnableDirectStream: nativeMode && !qualityConversion && !policy.convertProfile7,
         EnableTranscoding: true,
         AllowVideoStreamCopy:
-          !options.compatibility && !qualityConversion && !policy.convertProfile7 && (!(deliveredSubtitleIndex >= 0) || (nativeMode && !!P.playbackPolicy)),
-        MaxAudioChannels: nativeMode && P.playbackProfile
-          ? Number(deviceProfile.TranscodingProfiles[0].MaxAudioChannels) || 2
+          !options.compatibility && !qualityConversion && !policy.convertProfile7 && (!(deliveredSubtitleIndex >= 0) || nativeTrackControl),
+        MaxAudioChannels: audioOnly ? 2 : nativeMode && P.playbackProfile
+          ? policy.maxAudioChannels || Number(deviceProfile.TranscodingProfiles[0].MaxAudioChannels) || 2
           : nativeMode ? 6 : 2,
         AudioStreamIndex: options.audioIndex,
         SubtitleStreamIndex: subtitleCues ? -1 : options.subtitleIndex,
@@ -8818,20 +9245,45 @@
         info,
         session.token,
         device,
-        forceTranscode,
+        skipDirectPlay,
       );
       if (subtitleCues && selected.source.Id !== sourceMetadata.Id)
         throw new Error("Subtitle source changed. Try another track.");
       if (request !== playRequest || document.hidden) return;
-      if (previous)
-        await stop({
+      // A delayed retry must not undo a pause, seek or spontaneous recovery.
+      if (options.seekRecovery && previous && (!video.seeking ||
+          previous.seekSent !== options.seekRecovery || video.paused !== options.paused)) {
+        previous.metrics.retries--;
+        message("");
+        return;
+      }
+      if (options.reconnecting && previous && (video.paused || video.seeking || position() !== ticks)) {
+        previous.metrics.retries--;
+        message("");
+        return;
+      }
+      var priorReporting = Promise.resolve();
+      if (previous) {
+        // Detach the old decoder immediately. Its network cleanup can run
+        // alongside startup when the two playback sessions are independent.
+        var handoff = options.episodeHandoff && !previous.source.LiveStreamId &&
+          (previous.method === "DirectPlay" || (previous.sessionId && previous.sessionId !== info.PlaySessionId));
+        var retirement = stop({
           transition: true,
-          keepPlayer: !!options.trackChange && !wasLivePreview,
-          positionTicks: previous.item.Id === item.Id ? ticks : undefined,
+          keepPlayer: !!(options.trackChange || handoff) && !wasLivePreview,
+          positionTicks: options.seekRecovery ? previous.lastPositionTicks :
+            previous.item.Id === item.Id ? ticks : undefined,
         });
+        if (handoff) priorReporting = retirement.catch(function () {});
+        else await retirement;
+      }
       if (request !== playRequest || document.hidden) return;
       if (options.watchGroup && (!watchActive(options.watchGroup) || options.watchGroup.entry !== options.watchEntry)) return;
       playing = Object.assign(selected, {
+        metrics: options.metrics || { requestedAt: requestedAt, stalls: 0, bufferingMs: 0, retries: 0 },
+        progressAt: null,
+        decoderKey: sourceMetadata && sourceMetadata.Id === selected.source.Id ? decoderKey : null,
+        learnDecoder: options.learnDecoder,
         watchGroup: options.watchGroup,
         watchEntry: options.watchEntry,
         item: item,
@@ -8862,7 +9314,8 @@
         maxBitrate: maxBitrate,
         profileMaxBitrate: profileMaxBitrate,
         profileName: deviceProfile.Name,
-        policyReason: policy.reason,
+        mpv: !!policy.mpv && selected.method === "DirectPlay" && selected.source.Id === sourceMetadata.Id,
+        policyReason: policy.mpv && selected.method !== "DirectPlay" ? "Server conversion uses Media3" : policy.reason,
         pendingPreference: options.pendingPreference,
         pauseOnReady: !!options.paused,
         episodes: options.trackChange && previous ? previous.episodes : [],
@@ -8875,7 +9328,10 @@
         hasPlayed: false,
         lastSeek: 0,
         resumeDeadline: Date.now() + 30000,
-        reporting: Promise.resolve(),
+        // report() chains onto this promise so Stopped always precedes the next Playing.
+        reporting: priorReporting,
+        preparedMarkers: options.preparedMarkers,
+        keepBrowsePage: !!(options.keepBrowsePage || (previous && !wasLivePreview && previous.keepBrowsePage)),
         returnFocus:
           previous && !wasLivePreview
             ? previous.returnFocus
@@ -8889,10 +9345,9 @@
       closePlayerTools(false);
       closePlaybackPanel(false);
       updatePlaybackButtons();
-      loadPlaybackExtras(playing);
+      playing.skippedSegments = new Set();
       applySubtitleStyle(subtitleOverlay, subtitleStyle);
       renderSubtitleOverlay();
-      subtitleTimer = setInterval(renderSubtitleOverlay, 100);
       player.hidden = false;
       livePreview = false;
       document.body.classList.toggle("live-preview", livePreview);
@@ -8922,14 +9377,25 @@
       document.getElementById("end-time").textContent = "";
       if (P.playbackTracks && video.configure) {
         var tracks = P.playbackTracks(selected, sourceMetadata, playing.audioIndex, playing.subtitleIndex, subtitleCues, nativeMode, { server: session.server, itemId: item.Id, token: session.token });
+        if (playing.mpv) tracks.mpv = true;
         if (policy.convertProfile7 && selected.method === "DirectPlay" && selected.source.Id === sourceMetadata.Id)
           tracks.convertProfile7 = true;
         video.configure(tracks);
       }
-      if (P.configureDisplay) P.configureDisplay(nativeMode && !live ? localStorage.getItem("ember-display-matching") || "off" : "off");
+      if (P.configureDisplay) P.configureDisplay(nativeMode && !live && !playing.mpv ? localStorage.getItem("ember-display-matching") || "off" : "off");
+      if (video.setDirectContainer)
+        video.setDirectContainer(selected.method === "DirectPlay" ? selected.source.Container : null);
       video.src = selected.url + (ticks ? "#t=" + ticks / 10000000 : "");
+      if (!live) playing.progressTimer = setInterval(checkProgress, 2000);
       resumeTimer = setInterval(finishResume, 250);
+      var starting = playing;
+      if (!backgroundSubtitles) clearSubtitlePreview();
       video.load();
+      if (playing !== starting) return;
+      // Give the decoder first access to the server and connection pool.
+      if ((P.id === "webos" || P.id === "tizen") && item.Type === "Movie" && !starting.started)
+        starting.deferExtras = true;
+      else loadPlaybackExtras(starting);
       document.getElementById("leave-watch-group").hidden = !watchActive(playing.watchGroup);
       if (video.setArtwork) video.setArtwork({
         profile: systemProfile(playing.account), server: playing.account.server,
@@ -8938,6 +9404,9 @@
       if (livePreview && activeGuide) activeGuide.focusChannel(item.Id);
       else document.getElementById("toggle").focus();
       message(subtitleNotice);
+      if (backgroundSubtitles) run(function () {
+        if (playing === starting) return loadInitialSubtitles(starting, sourceMetadata, subtitleIndex);
+      });
       timer = setInterval(function () {
         run(function () {
           return report("/Progress");
@@ -8969,14 +9438,16 @@
     if (!playing) return;
     playing.metadataReady = true;
     if (document.hidden) return;
+    var active = playing;
     finishResume();
+    if (playing !== active) return;
     if (playing.pauseOnReady) {
       playing.hasPlayed = true;
       finishResume();
       showControls();
     } else
       run(function () {
-        if (playing && !document.hidden) return video.play();
+        if (playing === active && !document.hidden) return video.play();
       });
   };
   video.onplaying = function () {
@@ -8986,6 +9457,7 @@
       return;
     }
     playing.hasPlayed = true;
+    syncSubtitleTimer();
     finishResume();
     watchReport(playing && playing.watchGroup, false);
   };
@@ -8993,8 +9465,19 @@
     video.addEventListener(event, finishResume);
   });
   video.addEventListener("seeked", function () {
-    if (playing && playing.started && !video.error)
+    if (playing && playing.seekSent != null && !video.seeking) {
+      playing.metrics.seekMs = Date.now() - playing.seekSent;
+      playing.metrics.seekError = video.currentTime - playing.seekTarget;
+      playing.seekSent = null;
+    }
+    if (playing && playing.subtitleCues) renderSubtitleOverlay();
+    if (playing && playing.started && !video.error && !video.seeking) {
       playing.lastPositionTicks = Math.round(video.currentTime * 10000000);
+      if (playing.reportSeek && !(seekState && seekState.pending)) {
+        playing.reportSeek = false;
+        report("/Progress").catch(function () {});
+      }
+    }
   });
   ["loadedmetadata", "canplay", "seeked", "timeupdate"].forEach(function (event) {
     video.addEventListener(event, function () {
@@ -9022,10 +9505,23 @@
     if (!playing || video.error) return;
     finishResume();
     if (!playing) return;
-    playing.lastPositionTicks = position();
+    if (playing.started && !video.seeking && !video.paused && !document.hidden &&
+        video.currentTime > 0 && video.currentTime !== playing.progressTime) {
+      resetProgress(playing);
+      playing.progressAt = Date.now();
+      playing.progressTime = video.currentTime;
+      if (playing.metrics.startMs == null)
+        playing.metrics.startMs = playing.progressAt - playing.metrics.requestedAt;
+      if (playing.learnDecoder && session === playing.account &&
+          video.currentTime >= playing.resume + 3 && playing.seekSent == null) {
+        saveItemChoice("decoder-retries", playing.item.Id, {signature: playing.learnDecoder});
+        playing.learnDecoder = null;
+      }
+    }
+    if (!video.seeking) playing.lastPositionTicks = position();
     updateUpNext();
     updateSegment();
-    renderSubtitleOverlay();
+    if (playing.subtitleCues) renderSubtitleOverlay();
     if (playing.live) {
       var range = liveSeekWindow(),
         timeline = document.getElementById("timeline"),
@@ -9061,14 +9557,16 @@
       }
       return;
     }
-    var elapsed = position() / 10000000;
-    var duration = playing.live
-      ? 0
-      : playing.item.RunTimeTicks / 10000000 ||
-        (Number.isFinite(video.duration) ? video.duration : 0);
-    document.getElementById("clock").textContent = playing.live
-      ? "Live"
-      : formatTime(elapsed);
+    if (document.getElementById("controls").style.opacity !== "0")
+      renderVodTimeline();
+  };
+  function renderVodTimeline() {
+    var elapsed = seekState && seekState.active === playing && seekState.pending
+      ? seekState.target : video.seeking && playing.seekSent != null
+        ? playing.seekTarget : position() / 10000000;
+    var duration = playing.item.RunTimeTicks / 10000000 ||
+      (Number.isFinite(video.duration) ? video.duration : 0);
+    document.getElementById("clock").textContent = formatTime(elapsed);
     document.getElementById("end-time").textContent = duration ? "Ends at " + new Date(Date.now() + Math.max(0, duration - elapsed) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
     var timeline = document.getElementById("timeline");
     timeline.max = duration || 1;
@@ -9082,7 +9580,7 @@
     document.getElementById("remaining-time").textContent = duration
       ? "−" + formatTime(duration - elapsed)
       : "";
-  };
+  }
   function playbackFailed(active, reason, failureMessage) {
     if (!active || playing !== active || active.fallbackInProgress || active.pendingCompatibility) return;
     if (
@@ -9103,6 +9601,9 @@
     run(stop);
   }
   video.onerror = function () {
+    // Network failures, user stops and startup timeouts are not codec evidence.
+    if (playing && playing.method === "DirectPlay" && video.error && !playing.started)
+      playing.decoderRejected = video.error.code === 3 || video.error.code === 4;
     playbackFailed(playing, "Native playback failed",
       "Playback failed. Check server transcoding logs and TV codec support.");
   };
@@ -9115,15 +9616,97 @@
       active.item.RunTimeTicks || 0);
     clearInterval(timer);
     run(async function () {
-      await finishPlaybackReporting(active, active.completedPositionTicks);
+      var finishing = finishPlaybackReporting(active, active.completedPositionTicks);
       if (playing === active && watchActive(active.watchGroup)) {
+        await finishing;
+        if (playing !== active || !watchActive(active.watchGroup)) return;
         await watchApi(active.watchGroup, "Stop");
         return;
       }
+      if (active.item.Type !== "Episode") await finishing;
       if (playing === active) return advancePlayback(false);
     });
   };
+  function resetProgress(active) {
+    if (active.stallAt != null) {
+      active.metrics.bufferingMs += Date.now() - active.stallAt;
+      active.stallAt = null;
+    }
+    active.progressAt = null;
+  }
+  function checkProgress() {
+    var active = playing;
+    if (!active || active.live || !active.started) return;
+    if (video.seeking && active.seekSent != null && !busy && !document.hidden &&
+        !video.error && !active.completed && !active.fallbackInProgress &&
+        !watchActive(active.watchGroup) && Date.now() - active.seekSent >= 15000) {
+      // Reopen once at the requested target if the decoder never acknowledges it.
+      // Keep the earlier bookmark until the replacement actually starts.
+      if (active.metrics.retries) {
+        message("Seeking stalled again. Your last confirmed position has been kept.");
+        run(stop);
+        return;
+      }
+      active.metrics.retries++;
+      message("Seeking stalled. Reconnecting…");
+      var sent = active.seekSent;
+      run(async function () {
+        try {
+          await play(active.item, Math.round(active.seekTarget * 10000000), false, false, {
+            trackChange: true, seekRecovery: sent, paused: video.paused, metrics: active.metrics,
+            mediaSourceId: active.source.Id, audioIndex: active.audioIndex, subtitleIndex: active.subtitleIndex,
+          });
+        } catch (error) {
+          if (playing === active && video.seeking && active.seekSent === sent) {
+            message(error.message);
+            await stop();
+          } else if (playing !== active) throw error;
+        }
+      });
+      return;
+    }
+    if (busy || document.hidden || video.paused || video.seeking || video.error ||
+        active.completed || active.awaitingWatching || active.fallbackInProgress ||
+        watchActive(active.watchGroup) || (Number.isFinite(video.duration) && video.duration - video.currentTime < 2)) {
+      resetProgress(active);
+      return;
+    }
+    var now = Date.now();
+    // Some native players stop reporting events altogether on a network stall.
+    if (active.progressAt == null || active.progressTime !== video.currentTime) {
+      resetProgress(active);
+      active.progressTime = video.currentTime;
+      active.progressAt = now;
+      return;
+    }
+    if (now - active.progressAt < 3000) return;
+    if (active.stallAt == null) {
+      active.stallAt = active.progressAt;
+      active.metrics.stalls++;
+    }
+    if (now - active.progressAt < 15000) return;
+    resetProgress(active);
+    if (active.metrics.retries) {
+      playbackFailed(active, "Playback stalled again", "Playback stalled again. Check the server connection and try Resume.");
+      return;
+    }
+    active.metrics.retries++;
+    message("Playback stalled. Reconnecting…");
+    run(async function () {
+      try {
+        await play(active.item, position(), false, false, {
+          trackChange: true, reconnecting: true, metrics: active.metrics, mediaSourceId: active.source.Id,
+          audioIndex: active.audioIndex, subtitleIndex: active.subtitleIndex,
+        });
+      } catch (error) {
+        if (playing === active) playbackFailed(active, "Reconnect failed", error.message);
+        else throw error;
+      }
+    });
+  }
   video.onpause = function () {
+    if (playing) resetProgress(playing);
+    syncSubtitleTimer();
     showControls();
     setTransportState(true);
     run(function () {
@@ -9131,6 +9714,7 @@
     });
   };
   video.onplay = function () {
+    syncSubtitleTimer();
     showControls();
     setTransportState(false);
     run(function () {
@@ -9146,10 +9730,13 @@
     }
     if (!playing) return;
     clearSeekState();
+    clearInterval(playing.progressTimer);
+    resetProgress(playing);
     clearInterval(timer);
     clearTimeout(controlsTimer);
     clearInterval(resumeTimer);
     clearInterval(subtitleTimer);
+    subtitleTimer = null;
     subtitleOverlay.hidden = true;
     subtitleTextNode.textContent = "";
     var stopped = playing,
@@ -9166,6 +9753,7 @@
     livePreview = false;
     document.body.classList.remove("live-preview");
     closeSubtitleSearch(false);
+    cancelSubtitleLoad(stopped);
     stopped.extrasController.abort();
     closePlaybackPanel(false);
     video.pause();
@@ -9187,7 +9775,13 @@
         { Limit: 24, MediaTypes: "Video" }, null, "GET", { session: stopped.account })
         .then(function (data) { publishSystemContinueWatching(data.Items || [], stopped.account); }).catch(function () {});
     }
-    if (session === stopped.account) { homeCache.clear(); listingStates.clear(); previewCache.clear(); }
+    if (session === stopped.account && stopped.started) {
+      // Keep rails available for Back while refreshing progress in the background.
+      homeCache.forEach(function (entry) { entry.time = 0; });
+      listingStates.clear();
+      previewCache.clear(); cancelMoviePreview();
+      stack.forEach(function (frame) { if (frame.search) frame.search.time = 0; });
+    }
     if (!options.transition && stopped.started && !stopped.live &&
         session === stopped.account && main.refreshPlaybackRows)
       main.refreshPlaybackRows();
@@ -9202,13 +9796,14 @@
       stopped.started &&
       session === stopped.account &&
       !stopped.returnItem.IsLiveChannel &&
+      !stopped.keepBrowsePage &&
       !main.refreshPlaybackRows &&
       revision === stoppedRevision &&
       !playing &&
       stopped.returnFocus &&
       stopped.returnFocus.isConnected
     ) {
-      await detail(stopped.returnItem.Id, !!stopped.live);
+      await detail(stopped.returnItem.Id, !!stopped.live, true);
     }
   }
   function transportIcon(id, icon, label) {
@@ -9257,7 +9852,7 @@
     else {
       tools.hidden = false;
       this.setAttribute("aria-expanded", "true");
-      var first = tools.querySelector("button:not(:disabled)");
+      var first = tools.querySelector("button:not(:disabled):not([hidden])");
       if (first) first.focus();
     }
     showControls();
@@ -9268,14 +9863,19 @@
     document.getElementById("controls").setAttribute("aria-hidden", "true");
     if (document.getElementById("controls").contains(document.activeElement))
       document.activeElement.blur();
+    if (!skipSegment.hidden) updateSegment();
   }
   function showControls() {
     if (livePreview) return;
     hideSeekFeedback();
     var controls = document.getElementById("controls");
+    // Catch up immediately on reveal, including after a paused seek.
+    if (controls.style.opacity === "0" && playing && !playing.live && playing.started)
+      renderVodTimeline();
     controls.style.opacity = "1";
     controls.style.pointerEvents = "auto";
     controls.removeAttribute("aria-hidden");
+    if (!skipSegment.hidden) updateSegment();
     clearTimeout(controlsTimer);
     if (playing)
       controlsTimer = setTimeout(function () {
@@ -9417,7 +10017,7 @@
     if (seekHold && P.keyCode(event) === seekHold.key) seekHold = null;
   });
   window.addEventListener("blur", function () { seekHold = null; });
-  function seek(seconds, minimal) {
+  function seek(seconds, minimal, absolute) {
     if (!playing || !playing.started || playing.awaitingWatching) return;
     var range = liveSeekWindow();
     if (playing.live && !range) return;
@@ -9428,13 +10028,20 @@
       start = range ? range.start + 0.1 : 0,
       end = range ? range.end : Number.isFinite(video.duration) ? video.duration : playing.item.RunTimeTicks / 10000000;
     if (!Number.isFinite(base) || !Number.isFinite(end) || end <= start) return;
-    var target = Math.max(start, Math.min(end, base + seconds)), delta = target - base;
-    if (!delta) return;
+    var target = Math.max(start, Math.min(end, absolute ? seconds : base + seconds)), delta = target - base;
+    if (!delta && !absolute) return;
     if (watchActive(playing.watchGroup)) {
       var group = playing.watchGroup;
       return run(function () { return watchApi(group, "Seek", {PositionTicks: Math.round(target * 10000000)}); });
     }
     var state = previous || { active: playing, sent: 0 };
+    // A new input method starts a fresh burst, even immediately after scrubbing.
+    var input = absolute ? "target" : minimal ? "skip" : "button";
+    if (state.input !== input) {
+      state.input = input;
+      state.sent = 0;
+      state.delta = 0;
+    }
     if (!previous || now - state.updated >= 800 || Math.sign(state.delta) !== Math.sign(delta)) state.delta = 0;
     state.delta += delta;
     state.target = target;
@@ -9446,11 +10053,14 @@
       if (playing !== state.active || seekState !== state) return;
       state.pending = false;
       state.sent = Date.now();
+      playing.seekSent = state.sent;
+      playing.seekTarget = state.target;
+      resetProgress(playing);
       video.currentTime = state.target;
     }
     // Keep one logical target while native engines acknowledge seeks asynchronously.
     // Coalesce rapid repeats instead of making the decoder restart for every key event.
-    if (!minimal || now - state.sent >= 120) commit();
+    if (playing.live || input === "button" || now - state.sent >= 120) commit();
     else seekCommitTimer = setTimeout(commit, 120);
     if (minimal) {
       var feedback = document.getElementById("seek-feedback");
@@ -9468,22 +10078,28 @@
       showSeekPreview(Number(this.value), true);
       return;
     }
-    clearSeekState();
+    var target = Number(this.value);
+    showControls();
     if (playing.live) {
       var range = liveSeekWindow();
       if (!range) return;
       video.currentTime = Math.max(
         range.start + 0.1,
-        Math.min(range.end, Number(this.value)),
+        Math.min(range.end, target),
       );
-    } else video.currentTime = Number(this.value);
-    showControls();
-    if (!playing.live) showSeekPreview(Number(this.value), true);
+    } else {
+      seek(target, false, true);
+      this.value = target;
+    }
   };
   document.getElementById("timeline").onchange = function () {
     if (playing && watchActive(playing.watchGroup)) {
       var group = playing.watchGroup, target = Number(this.value);
       return run(function () { return watchApi(group, "Seek", {PositionTicks: Math.round(target * 10000000)}); });
+    }
+    if (playing && !playing.live && (video.seeking || (seekState && seekState.pending))) {
+      playing.reportSeek = true;
+      return;
     }
     run(function () {
       return report("/Progress");
@@ -9501,7 +10117,7 @@
     else if (command.action === "next" || command.action === "previous") {
       var control = document.getElementById(command.action + "-video");
       if (!control.disabled && !control.hidden) control.click();
-    } else if (!playing.live && command.action === "seek" && Number.isFinite(command.position)) seek(command.position / 1000 - video.currentTime);
+    } else if (!playing.live && command.action === "seek" && Number.isFinite(command.position)) seek(command.position / 1000, false, true);
     else if (!playing.live && command.action === "forward") seek(10);
     else if (!playing.live && command.action === "rewind") seek(-10);
   });
@@ -9518,6 +10134,10 @@
     showControls();
   };
   document.addEventListener("focusin", function (e) {
+    if (horizontalStep && main.contains(e.target)) {
+      contentFocus = e.target;
+      return;
+    }
     document
       .querySelector("header")
       .classList.toggle("drawer-open", nav.contains(e.target));
@@ -9600,7 +10220,8 @@
     }
     if (key === 461 || key === 27) {
       e.preventDefault();
-      run(back);
+      var lgBack = P.id === "webos" && key === 461;
+      if (!lgBack || !e.repeat) run(function () { return back(lgBack); });
       return;
     }
     var detailSubtitleMenu = document.getElementById("detail-subtitle-menu");
@@ -9671,8 +10292,8 @@
     }
     if (playing && !livePreview) {
       var panelOpen = !document.getElementById("playback-panel").hidden;
-      var controlsHidden =
-        document.getElementById("controls").style.opacity === "0";
+      var controls = document.getElementById("controls");
+      var controlsHidden = controls.style.opacity === "0";
       if (!panelOpen && controlsHidden && [37, 39, 412, 417].indexOf(key) >= 0) {
         e.preventDefault();
         remoteSeek(key, e, true);
@@ -9680,6 +10301,12 @@
       }
       if (!panelOpen && controlsHidden && key === 13 && !skipSegment.hidden) {
         e.preventDefault(); skipCurrentSegment(skipSegment.segment); return;
+      }
+      if (!panelOpen && key === 40 && (controlsHidden || !controls.contains(document.activeElement))) {
+        e.preventDefault();
+        showControls();
+        document.getElementById("player-options").focus();
+        return;
       }
       if (document.activeElement === skipSegment && key >= 37 && key <= 40) {
         e.preventDefault(); showControls(); document.getElementById("toggle").focus(); return;
@@ -9768,9 +10395,9 @@
             )
           ].focus();
         else if (key === 38) document.getElementById("timeline").focus();
-        else if (!skipSegment.hidden) skipSegment.focus();
         else if (!tools.hidden)
-          tools.querySelector("button:not(:disabled)").focus();
+          tools.querySelector("button:not(:disabled):not([hidden])").focus();
+        else if (!playing.live) run(function () { return openPlaybackPanel("queue"); });
         else document.getElementById("player-options").focus();
         return;
       }
@@ -9779,17 +10406,27 @@
         document.getElementById("toggle").focus();
         return;
       }
+      if (focused.id === "timeline" && key === 38 && !skipSegment.hidden) {
+        e.preventDefault();
+        skipSegment.focus();
+        return;
+      }
       if (tools.contains(focused)) {
         e.preventDefault();
-        var group = focused.closest(".player-tool-group"), groups = Array.prototype.slice.call(tools.querySelectorAll(".player-tool-group"));
-        var members = Array.prototype.slice.call(group.querySelectorAll("button:not(:disabled)")), column = members.indexOf(focused), row = groups.indexOf(group);
+        var groups = Array.prototype.map.call(tools.children, function (group) {
+          return group.matches("button")
+            ? (group.hidden || group.disabled ? [] : [group])
+            : Array.prototype.slice.call(group.querySelectorAll("button:not(:disabled):not([hidden])"));
+        }).filter(function (members) { return members.length; });
+        var row = groups.findIndex(function (members) { return members.indexOf(focused) >= 0; });
+        if (row < 0) return;
+        var members = groups[row], column = members.indexOf(focused);
         if (key === 37 || key === 39) {
           (members[column + (key === 37 ? -1 : 1)] || focused).focus();
         } else {
-          var nextGroup = groups[row + (key === 38 ? -1 : 1)];
-          if (nextGroup) {
-            var nextMembers = nextGroup.querySelectorAll("button:not(:disabled)");
-            if (nextMembers.length) nextMembers[Math.min(column, nextMembers.length - 1)].focus();
+          var nextMembers = groups[row + (key === 38 ? -1 : 1)];
+          if (nextMembers) {
+            nextMembers[Math.min(column, nextMembers.length - 1)].focus();
           } else if (key === 38) document.getElementById("player-options").focus();
         }
         return;
@@ -9999,6 +10636,20 @@
       return;
     }
     var rail = (!playing || livePreview) && active.closest(".rail");
+    if (rail && (key === 37 || key === 39) && active.parentNode === rail &&
+        rail.parentNode.classList.contains("home-row")) {
+      var neighbor = key === 37 ? active.previousElementSibling : active.nextElementSibling;
+      if (neighbor && neighbor.tagName === "BUTTON") {
+        // Horizontal steps never need to reposition the vertical Home scroller.
+        var edge = rail.getBoundingClientRect(), cardRect = neighbor.getBoundingClientRect();
+        horizontalStep = true;
+        try { neighbor.focus({ preventScroll: true }); }
+        finally { horizontalStep = false; }
+        if (cardRect.right > edge.right - 12) rail.scrollLeft += cardRect.right - edge.right + 12;
+        else if (cardRect.left < edge.left + 12) rail.scrollLeft += cardRect.left - edge.left - 12;
+        return;
+      }
+    }
     if (rail) {
       var rowCards = Array.prototype.slice.call(
           rail.querySelectorAll("button"),
@@ -10099,15 +10750,18 @@
       if (playing && watchActive(playing.watchGroup)) run(stop);
       else run(function () { return leaveWatchGroup(true); });
     }
-    if (document.hidden) closeSubtitleSearch(false);
+    if (document.hidden) { clearSubtitlePreview(); closeSubtitleSearch(false); }
     if (document.hidden && cancelQuickConnect) {
       login();
       message(
         "Quick Connect cancelled while the app was hidden. Generate a new code to continue.",
       );
     }
+    if (document.hidden) cancelMoviePreview();
+    else if (!playing && main.refreshPlaybackRows) main.refreshPlaybackRows();
     if (!document.hidden && playing) updateUpNext();
-    if (document.hidden) subtitleOverlay.hidden = true;
+    syncSubtitleTimer();
+    if (playing) renderSubtitleOverlay();
     if (document.hidden && playing) {
       hideUpNext();
       if (playing.live) run(stop);
