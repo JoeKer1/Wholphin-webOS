@@ -69,6 +69,7 @@ import androidx.media3.ui.compose.state.rememberPlayPauseButtonState
 import androidx.media3.ui.compose.state.rememberPresentationState
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.surfaceColorAtElevation
+import com.github.damontecres.wholphin.data.model.PlaylistItem
 import com.github.damontecres.wholphin.mpv.MpvPlayer
 import com.github.damontecres.wholphin.preferences.AssPlaybackMode
 import com.github.damontecres.wholphin.preferences.DpadSeekMode
@@ -192,6 +193,19 @@ fun PlaybackPageContent(
 
     val presentationState = rememberPresentationState(player, false)
     val playbackState by rememberPlayerState(player)
+    val upcoming = state.nextItem() as? PlaylistItem.Media
+    LaunchedEffect(player, state.currentPlayback?.item?.id, upcoming?.id) {
+        if (upcoming == null || state.currentPlayback == null) return@LaunchedEffect
+        while (true) {
+            val duration = player.duration
+            val remaining = duration - player.currentPosition
+            if (player.isPlaying && duration > 0 && remaining in 1L..60_000L) {
+                viewModel.prepareSegments(upcoming.id)
+                break
+            }
+            delay(5.seconds)
+        }
+    }
     var showBuffering by remember { mutableStateOf(false) }
     LaunchedEffect(playbackState) {
         if (playbackState == PlayerState.BUFFERING) {
@@ -608,7 +622,7 @@ fun PlaybackPageContent(
         ) {
             state.currentSegment?.let { segment ->
                 val focusRequester = remember { FocusRequester() }
-                LaunchedEffect(Unit) {
+                LaunchedEffect(segment.segment.id) {
                     focusRequester.tryRequestFocus()
                     delay(10.seconds)
                     viewModel.updateSegment(segment.segment.id, true)
@@ -640,8 +654,8 @@ fun PlaybackPageContent(
                     .align(Alignment.BottomCenter),
         ) {
             state.nextUp?.let {
-                var autoPlayEnabled by remember { mutableStateOf(viewModel.shouldAutoPlayNextUp()) }
-                var timeLeft by remember {
+                var autoPlayEnabled by remember(it.id) { mutableStateOf(viewModel.shouldAutoPlayNextUp()) }
+                var timeLeft by remember(it.id) {
                     mutableLongStateOf(
                         preferences.appPreferences.playbackPreferences.autoPlayNextDelaySeconds,
                     )
@@ -651,17 +665,13 @@ fun PlaybackPageContent(
                     autoPlayEnabled = false
                 }
                 if (autoPlayEnabled) {
-                    LaunchedEffect(Unit) {
-                        if (timeLeft == 0L) {
+                    LaunchedEffect(player, it.id) {
+                        while (timeLeft > 0) {
+                            delay(1.seconds)
+                            if (player.isPlaying || player.playbackState == PlayerState.ENDED.value) timeLeft--
+                        }
+                        if (timeLeft == 0L && autoPlayEnabled && viewModel.state.value.nextUp?.id == it.id) {
                             viewModel.playNextUp()
-                        } else {
-                            while (timeLeft > 0) {
-                                delay(1.seconds)
-                                timeLeft--
-                            }
-                            if (timeLeft == 0L && autoPlayEnabled) {
-                                viewModel.playNextUp()
-                            }
                         }
                     }
                 }

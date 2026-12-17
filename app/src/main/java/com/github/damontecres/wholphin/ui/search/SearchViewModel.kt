@@ -278,10 +278,7 @@ class SearchViewModel
                                 api.itemsApi.getItems(request).toBaseItems(api, false)
                             }
                         }
-                    val sorted =
-                        items.sortedWith(
-                            compareBy<BaseItem> { SearchRelevance.score(it, query) },
-                        )
+                    val sorted = SearchRelevance.ranked(items, query)
                     Timber.v("Search finished for %s, %s results", type, sorted.size)
                     _state.value.results[type] = SearchResult.Success(sorted)
                 } catch (ex: CancellationException) {
@@ -311,10 +308,7 @@ class SearchViewModel
                         result.items.map {
                             BaseItem(it, false)
                         }
-                    val sorted =
-                        items.sortedWith(
-                            compareBy<BaseItem> { SearchRelevance.score(it, query) },
-                        )
+                    val sorted = SearchRelevance.ranked(items, query)
                     Timber.v("searchCombined complete %s results", sorted.size)
                     _state.update { it.copy(combinedResults = SearchResult.Success(sorted)) }
                 } catch (ex: Exception) {

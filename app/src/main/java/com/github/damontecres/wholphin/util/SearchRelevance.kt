@@ -7,6 +7,17 @@ import java.util.Locale
 object SearchRelevance {
     private val REGEX_PATTERN = Regex("^/(.+)/(i)?$")
 
+    fun ranked(
+        items: List<BaseItem>,
+        query: String,
+    ): List<BaseItem> {
+        val scorer = Scorer(query)
+        return items
+            .map { it to scorer.score(it.name, it.type) }
+            .sortedBy { it.second }
+            .map { it.first }
+    }
+
     fun score(
         item: BaseItem,
         query: String,
@@ -16,36 +27,43 @@ object SearchRelevance {
         name: String?,
         type: BaseItemKind,
         query: String,
-    ): Int {
-        val name = name?.lowercase(Locale.getDefault()) ?: return Int.MAX_VALUE
-        val q = query.lowercase(Locale.getDefault())
+    ): Int = Scorer(query).score(name, type)
 
-        REGEX_PATTERN.find(query)?.let { match ->
-            val pattern = match.groupValues[1]
-            val caseInsensitive = match.groupValues[2] == "i"
-            return regexScore(name, pattern, caseInsensitive) + typeBonus(type)
+    private class Scorer(
+        query: String,
+    ) {
+        private val locale = Locale.getDefault()
+        private val normalizedQuery = query.lowercase(locale)
+        private val match = REGEX_PATTERN.matchEntire(query)
+        private val regex =
+            match?.let {
+                val options = if (it.groupValues[2] == "i") setOf(RegexOption.IGNORE_CASE) else emptySet()
+                try {
+                    Regex(it.groupValues[1], options)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+
+        fun score(
+            name: String?,
+            type: BaseItemKind,
+        ): Int {
+            if (name == null) return Int.MAX_VALUE
+            if (match != null) {
+                val score = if (regex?.containsMatchIn(name) == true) 250 else 400
+                return score + typeBonus(type)
+            }
+            val title = name.lowercase(locale)
+            return when {
+                title == normalizedQuery -> 0
+                title.startsWith(normalizedQuery) -> 100
+                title.contains(" $normalizedQuery") -> 200
+                title.contains(normalizedQuery) -> 300
+                else -> fuzzyScore(title, normalizedQuery)
+            } + typeBonus(type)
         }
-
-        return when {
-            name == q -> 0
-            name.startsWith(q) -> 100
-            name.contains(" $q") -> 200
-            name.contains(q) -> 300
-            else -> fuzzyScore(name, q)
-        } + typeBonus(type)
     }
-
-    private fun regexScore(
-        name: String,
-        pattern: String,
-        caseInsensitive: Boolean,
-    ): Int =
-        try {
-            val options = if (caseInsensitive) setOf(RegexOption.IGNORE_CASE) else emptySet()
-            if (Regex(pattern, options).containsMatchIn(name)) 250 else 400
-        } catch (e: Exception) {
-            400
-        }
 
     private fun fuzzyScore(
         name: String,
@@ -66,22 +84,20 @@ object SearchRelevance {
         s1: String,
         s2: String,
     ): Int {
-        val m = s1.length
-        val n = s2.length
-        val dp = Array(m + 1) { IntArray(n + 1) }
-        for (i in 0..m) dp[i][0] = i
-        for (j in 0..n) dp[0][j] = j
-        for (i in 1..m) {
-            for (j in 1..n) {
-                dp[i][j] =
-                    if (s1[i - 1] == s2[j - 1]) {
-                        dp[i - 1][j - 1]
-                    } else {
-                        1 + minOf(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1])
-                    }
+        // Each cell only needs the previous row and the current left neighbor.
+        if (s2.length > s1.length) return levenshteinDistance(s2, s1)
+        val row = IntArray(s2.length + 1) { it }
+        for (i in s1.indices) {
+            var diagonal = row[0]
+            row[0] = i + 1
+            for (j in s2.indices) {
+                val above = row[j + 1]
+                row[j + 1] =
+                    if (s1[i] == s2[j]) diagonal else 1 + minOf(above, row[j], diagonal)
+                diagonal = above
             }
         }
-        return dp[m][n]
+        return row.last()
     }
 
     private fun typeBonus(type: BaseItemKind): Int =

@@ -83,6 +83,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,6 +110,7 @@ import org.jellyfin.sdk.api.sockets.subscribe
 import org.jellyfin.sdk.model.DeviceInfo
 import org.jellyfin.sdk.model.api.BaseItemKind
 import org.jellyfin.sdk.model.api.ImageType
+import org.jellyfin.sdk.model.api.MediaSegmentDto
 import org.jellyfin.sdk.model.api.MediaSegmentType
 import org.jellyfin.sdk.model.api.MediaStreamType
 import org.jellyfin.sdk.model.api.MediaType
@@ -471,6 +473,8 @@ class PlaybackViewModel
                 val isLiveTv = item.type == BaseItemKind.TV_CHANNEL
                 val base = item.data
 
+                val languages = async { streamChoiceService.getPlaybackLanguageChoice(base) }
+
                 // Use the provided playback parameters or else check if the database has some
                 val itemPlayback =
                     serverRepository.currentUser?.let { user ->
@@ -490,7 +494,7 @@ class PlaybackViewModel
                         null
                     }
 
-                val plc = streamChoiceService.getPlaybackLanguageChoice(base)
+                val plc = languages.await()
 
                 if (mediaSource == null && !isLiveTv) {
                     showToast(
@@ -1110,6 +1114,23 @@ class PlaybackViewModel
             }
         }
 
+        // The playlist already holds episode sources. Only warm marker data,
+        // leaving stream selection and reporting until the actual transition.
+        @Volatile
+        private var preparedSegments: Pair<UUID, List<MediaSegmentDto>>? = null
+
+        internal suspend fun prepareSegments(nextId: UUID) {
+            if (state.value.nextItem()?.id != nextId || preparedSegments?.first == nextId) return
+            try {
+                val data by api.mediaSegmentsApi.getItemSegments(nextId)
+                if (state.value.nextItem()?.id == nextId) preparedSegments = nextId to data.items
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.d(e, "Next item markers unavailable")
+            }
+        }
+
         // Variables for tracking segment state
         @VisibleForTesting
         internal var segmentJob: Job? = null
@@ -1134,16 +1155,21 @@ class PlaybackViewModel
             segmentJob =
                 viewModelScope.launchIO {
                     val prefs = preferences.appPreferences.playbackPreferences
-                    val segments by api.mediaSegmentsApi.getItemSegments(itemId)
-                    if (segments.items.isNotEmpty()) {
+                    val prepared = preparedSegments
+                    preparedSegments = null
+                    val segments =
+                        prepared?.takeIf { it.first == itemId }?.second
+                            ?: api.mediaSegmentsApi.getItemSegments(itemId).content.items
+                    if (segments.isNotEmpty()) {
                         while (isActive) {
                             delay(500L)
                             val currentTicks =
                                 onMain { player.currentPosition.milliseconds.inWholeTicks }
                             val currentSegment =
-                                segments.items
+                                segments
                                     .firstOrNull {
-                                        it.type != MediaSegmentType.UNKNOWN && currentTicks >= it.startTicks && currentTicks < it.endTicks
+                                        it.itemId == itemId && it.type != MediaSegmentType.UNKNOWN &&
+                                            it.startTicks >= 0 && currentTicks >= it.startTicks && currentTicks < it.endTicks
                                     }
                             if (currentSegment != null &&
                                 currentSegment.itemId == this@PlaybackViewModel.itemId
@@ -1162,7 +1188,17 @@ class PlaybackViewModel
                                 }
                                 val state = state.value
 
-                                if (currentSegment.type == MediaSegmentType.OUTRO &&
+                                // A partial outro may be followed by a scene. Keep it playable.
+                                val finalCredits =
+                                    if (currentSegment.type == MediaSegmentType.OUTRO) {
+                                        val duration =
+                                            onMain { player.duration }.takeIf { it > 0 }?.milliseconds?.inWholeTicks
+                                                ?: state.currentPlayback?.item?.data?.runTimeTicks
+                                        duration != null && duration > 0 && currentSegment.endTicks >= duration
+                                    } else {
+                                        false
+                                    }
+                                if (finalCredits &&
                                     prefs.showNextUpWhen == ShowNextUpWhen.DURING_CREDITS &&
                                     state.hasNext &&
                                     outroShownSegments.add(currentSegment.id)
@@ -1172,7 +1208,7 @@ class PlaybackViewModel
                                         Timber.v("Setting next up during outro to ${nextItem?.id}")
                                         _state.update { it.copy(nextUp = nextItem.item) }
                                     }
-                                } else {
+                                } else if (state.nextUp == null) {
                                     val behavior =
                                         when (currentSegment.type) {
                                             MediaSegmentType.COMMERCIAL -> prefs.skipCommercials
@@ -1206,7 +1242,7 @@ class PlaybackViewModel
                                         _state.update { it.copy(currentSegment = newSegment) }
                                     }
                                 }
-                            } else if (currentSegment == null) {
+                            } else if (currentSegment == null && state.value.currentSegment != null) {
                                 _state.update { it.copy(currentSegment = null) }
                             }
                         }

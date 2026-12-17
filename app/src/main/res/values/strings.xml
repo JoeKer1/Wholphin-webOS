@@ -358,7 +358,7 @@
     <string name="skip_commercials_behavior">Skip commercials behavior</string>
     <string name="skip_forward_preference">Skip forward</string>
     <string name="skip_intro_behavior">Skip intro behavior</string>
-    <string name="skip_outro_behavior">Skip outro behavior</string>
+    <string name="skip_outro_behavior">Skip credits behavior</string>
     <string name="skip_previews_behavior">Skip previews behavior</string>
     <string name="skip_recap_behavior">Skip recap behavior</string>
     <string name="update_available">Update available</string>
@@ -385,7 +385,7 @@
     <string name="skip_segment_commercial">Skip Ads</string>
     <string name="skip_segment_preview">Skip Preview</string>
     <string name="skip_segment_recap">Skip Recap</string>
-    <string name="skip_segment_outro">Skip Outro</string>
+    <string name="skip_segment_outro">Skip Credits</string>
     <string name="skip_segment_intro">Skip Intro</string>
     <string name="played">Played</string>
     <string name="filter">Filter</string>

@@ -612,6 +612,41 @@ class PlaybackViewModelTests {
         }
 
     @Test
+    fun `During credits waits for the final outro after a scene`() =
+        runTest(testDispatcher, timeout = 8.seconds) {
+            setupForPlaylist()
+            setupPreferences {
+                showNextUpWhen = ShowNextUpWhen.DURING_CREDITS
+                skipOutros = SkipSegmentBehavior.ASK_TO_SKIP
+            }
+            val credits = introSegmentMovie2.copy(type = MediaSegmentType.OUTRO)
+            val finalCredits =
+                credits.copy(
+                    id = UUID.randomUUID(),
+                    startTicks = 15.seconds.inWholeTicks,
+                    endTicks = 20.seconds.inWholeTicks,
+                )
+            coEvery { mockMediaSegmentsApi.getItemSegments(movie.id) } returns
+                successResponse(MediaSegmentDtoQueryResult(emptyList(), 0, 0))
+            coEvery { mockMediaSegmentsApi.getItemSegments(movie2.id) } returns
+                successResponse(MediaSegmentDtoQueryResult(listOf(credits, finalCredits), 2, 0))
+            val viewModel = createViewModel(Destination.PlaybackList(playlist.id))
+            every { mockPlayer.duration } returns 20.seconds.inWholeMilliseconds
+            every { mockPlayer.currentPosition } returns 6.seconds.inWholeMilliseconds
+            try {
+                viewModel.playNextUp()
+                testScheduler.advanceTimeBy(1500.milliseconds)
+                Assert.assertNull(viewModel.state.value.nextUp)
+                Assert.assertEquals(credits, viewModel.state.value.currentSegment?.segment)
+                every { mockPlayer.currentPosition } returns 16.seconds.inWholeMilliseconds
+                testScheduler.advanceTimeBy(1500.milliseconds)
+                Assert.assertEquals(movie3.id, viewModel.state.value.nextUp?.id)
+            } finally {
+                viewModel.segmentJob?.cancel()
+            }
+        }
+
+    @Test
     fun `Media segments auto skip`() =
         runTest(testDispatcher, timeout = 8.seconds) {
             setupForPlaylist()
@@ -630,6 +665,9 @@ class PlaybackViewModelTests {
                 Assert.assertNull(state.currentSegment)
             }
 
+            viewModel.prepareSegments(movie3.id)
+            viewModel.prepareSegments(movie2.id)
+            viewModel.prepareSegments(movie2.id)
             every { mockPlayer.currentPosition } returns 5.5.seconds.inWholeMilliseconds
 
             try {
@@ -642,6 +680,8 @@ class PlaybackViewModelTests {
                     Assert.assertEquals(introSegmentMovie2, state.currentSegment?.segment)
                     Assert.assertTrue(state.currentSegment?.interacted == true)
                 }
+                coVerify(exactly = 1) { mockMediaSegmentsApi.getItemSegments(movie2.id) }
+                coVerify(exactly = 0) { mockMediaSegmentsApi.getItemSegments(movie3.id) }
                 verify(exactly = 1) {
                     // Verify only skipping a single time
                     mockPlayer.seekTo(introSegmentMovie2.endTicks.ticks.inWholeMilliseconds + 1)
